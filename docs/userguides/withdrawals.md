@@ -55,10 +55,13 @@ A queued transfer response is acceptance, not completion.
 
 ## 2. Signature delivery and status
 
-`WithdrawalManager.init_withdrawal(..., then_execute=True)` subscribes before
-initialization, waits for a successful acknowledgement, and uses signature
-hints plus status reads to claim. The manager also resynchronizes after a
-reconnect. It uses the native amount carried by the approval.
+`WithdrawalManager.init_withdrawal(..., then_execute=True)` reads the vault's
+`withdrawalQuorum()`, subscribes before initialization and waits for a successful
+acknowledgement. It then reads withdrawal status after initialization, at
+once on a signature hint or reconnect, and every `poll_interval` until a row
+holds at least the withdrawal quorum of matching approvals, or `poll_timeout`
+passes. A status read that fails with a retryable error is retried. It uses the
+native amount carried by the approval.
 
 For a manual recovery read:
 
@@ -68,8 +71,8 @@ for row in rows:
     print(row)  # awaiting_signature or approved, grouped by signed payload
 ```
 
-A timeout after submission is ambiguous. Inspect status before submitting
-another request. A successful subscription frame must have nonempty channels
+A timeout after submission does not mean the withdrawal failed. Check its
+status before submitting another. A successful subscription frame must have nonempty channels
 and no errors; a rejected frame does not authorize initialization.
 
 ## 3. Cancel a transfer remainder

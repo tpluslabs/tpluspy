@@ -4,6 +4,7 @@ from eth_pydantic_types import HexBytes
 from pydantic import BaseModel, field_validator
 
 from tplus.model.conversion import ConversionInfo
+from tplus.model.types import ChainID
 
 
 class InnerApproval(BaseModel):
@@ -31,8 +32,14 @@ class SettlementApproval(BaseModel):
 
 
 class WithdrawalApproval(BaseModel):
+    """One clearing engine's approval of a withdrawal and the chain amount it pays out."""
+
     inner: InnerApproval
     expiry: int
+    """Signature expiry, in unix seconds."""
+
+    chain_id: ChainID
+    """The chain the signature is for."""
 
     epoch_hash: HexBytes
     """The checkpoint epoch hash the approval is tied to."""

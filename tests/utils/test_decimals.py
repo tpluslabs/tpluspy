@@ -1,8 +1,13 @@
+from decimal import Context, Decimal, localcontext
+
 import pytest
 
 from tplus.constants import CLEARING_ENGINE_DECIMALS
+from tplus.exceptions import OrderScaleError
+from tplus.model.types import U64_MAX
 from tplus.utils.decimals import (
     convert_decimals,
+    to_book_units,
     to_chain_decimals,
     to_inventory_decimals,
 )
@@ -68,3 +73,59 @@ def test_roundtrip_invertible(rounding):
     else:
         # Rounding up can overshoot slightly
         assert back >= amount
+
+
+@pytest.mark.parametrize(
+    ("value", "decimals", "expected"),
+    [
+        pytest.param(Decimal("105400.25"), 2, 10_540_025, id="positive-decimals"),
+        pytest.param(Decimal("5000"), -3, 5, id="negative-decimals"),
+        pytest.param(Decimal("7"), 0, 7, id="zero-decimals"),
+        pytest.param(Decimal("0"), 18, 0, id="zero-value"),
+        pytest.param(Decimal("1.500"), 3, 1_500, id="trailing-zeros-at-scale"),
+        pytest.param(Decimal("1.50000"), 3, 1_500, id="trailing-zeros-past-scale"),
+        pytest.param(Decimal("1E+3"), -3, 1, id="exponent-notation"),
+        pytest.param(Decimal("1E-18"), 18, 1, id="smallest-unit-at-18"),
+        pytest.param(Decimal(U64_MAX), 0, U64_MAX, id="u64-max"),
+    ],
+)
+def test_to_book_units_scales_by_decimals(value, decimals, expected):
+    assert to_book_units(value, decimals, "quantity") == expected
+
+
+@pytest.mark.parametrize(
+    ("value", "decimals", "error_match"),
+    [
+        pytest.param(Decimal("0.155"), 2, "not a whole number", id="fraction-left-over"),
+        pytest.param(Decimal("5500"), -3, "not a whole number", id="fraction-at-negative-decimals"),
+        pytest.param(Decimal(U64_MAX + 1), 0, "does not fit u64", id="one-past-u64-max"),
+        pytest.param(Decimal("-1"), 0, "does not fit u64", id="negative-value"),
+        pytest.param(Decimal("NaN"), 2, "not a whole number", id="nan"),
+        pytest.param(Decimal("Infinity"), 2, "not a whole number", id="infinity"),
+        pytest.param(Decimal("sNaN"), 2, "not a whole number", id="signaling-nan"),
+        pytest.param(
+            Decimal("1.0000000000000000000000000001"),
+            0,
+            "not a whole number",
+            id="fraction-past-default-precision",
+        ),
+        pytest.param(Decimal("1E-999999999"), 0, "not a whole number", id="tiny-exponent"),
+        pytest.param(Decimal("1E+999999999"), 0, "does not fit u64", id="huge-exponent"),
+    ],
+)
+def test_to_book_units_refuses_unscalable_values(value, decimals, error_match):
+    with pytest.raises(OrderScaleError, match=error_match) as error:
+        to_book_units(value, decimals, "quantity")
+
+    assert error.value.field == "quantity"
+
+
+def test_to_book_units_refuses_fraction_under_low_caller_precision():
+    with localcontext(Context(prec=6)), pytest.raises(OrderScaleError, match="not a whole number"):
+        to_book_units(Decimal("105400.255"), 2, "price")
+
+
+@pytest.mark.parametrize("decimals", range(-6, 19))
+def test_to_book_units_round_trips_every_unit_count(decimals):
+    for units in (0, 1, 9, 10, 123_456_789, U64_MAX):
+        assert to_book_units(Decimal(units).scaleb(-decimals), decimals, "quantity") == units

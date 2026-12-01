@@ -16,6 +16,7 @@ from typing import Any, cast
 from pydantic import BaseModel, ConfigDict, Field
 
 from tplus.model.asset_identifier import Address32
+from tplus.model.types import ChainID
 
 
 class DepositLanded(BaseModel):
@@ -26,7 +27,7 @@ class DepositLanded(BaseModel):
     user: str
     asset: str
     amount: str  # U256 in INVENTORY_DECIMALS (1e18) — string-encoded by serde
-    chain_id: str = Field(alias="chain_id")
+    chain_id: ChainID = Field(alias="chain_id")
     deposit_nonce: int = Field(alias="deposit_nonce")
     timestamp_ns: int = Field(alias="timestamp_ns")
 
@@ -39,7 +40,7 @@ class WithdrawalCompleted(BaseModel):
     user: str
     asset: str
     amount: str
-    chain_id: str = Field(alias="chain_id")
+    chain_id: ChainID = Field(alias="chain_id")
     withdrawal_nonce: int = Field(alias="withdrawal_nonce")
     timestamp_ns: int = Field(alias="timestamp_ns")
 
@@ -50,7 +51,7 @@ class WithdrawalExpired(BaseModel):
     user: str
     asset: str
     amount: str  # U256 in INVENTORY_DECIMALS (1e18).
-    chain_id: str
+    chain_id: ChainID
     withdrawal_nonce: int
     timestamp_ns: int
 
@@ -73,7 +74,7 @@ class SettlementCompleted(BaseModel):
     amount_in: str
     asset_out: str
     amount_out: str
-    chain_id: str
+    chain_id: ChainID
     settlement_nonce: int
     fee_collected: str
     """The rebalancing fee this ingestion collected for the fee account, in canonical units
@@ -137,7 +138,7 @@ class WithdrawalSignatureAvailable(BaseModel):
     user: str
     asset: Address32  # Token address on chain_id.
     amount: str  # Token units normalized to 1e18.
-    chain_id: str
+    chain_id: ChainID
     withdrawal_nonce: int
     valid_until_secs: int
     timestamp_ns: int

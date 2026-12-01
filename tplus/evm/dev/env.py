@@ -283,7 +283,7 @@ class DeveloperEnvironment(ManagerAccessMixin):
     async def init_withdrawal(
         self,
         asset: AssetAddress,
-        amount: Amount,
+        amount: int | Amount,
         user: "UserLike | None" = None,
         target: "Address32 | str | None" = None,
         nonce: int | None = None,
@@ -357,7 +357,11 @@ class DeveloperEnvironment(ManagerAccessMixin):
                 await asyncio.wait_for(ready, timeout)
                 approvals = await asyncio.wait_for(
                     self.withdrawal_manager._wait_for_approvals(
-                        user_pubkey, target_nonce, changed, poll_interval
+                        user_pubkey,
+                        target_nonce,
+                        self.withdrawal_manager.vault.get_withdrawal_quorum(),
+                        changed,
+                        poll_interval,
                     ),
                     timeout,
                 )

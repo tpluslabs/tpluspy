@@ -1,5 +1,6 @@
 import pytest
 
+from tests.conftest import EXAMPLE_TOKEN, EXAMPLE_TOKEN_HEX
 from tplus.utils.address import to_evm_address
 
 
@@ -7,13 +8,13 @@ from tplus.utils.address import to_evm_address
     "address,expected",
     (
         pytest.param(
-            "62622E77D1349Face943C6e7D5c01C61465FE1dc000000000000000000000000",
-            "0x62622E77D1349Face943C6e7D5c01C61465FE1dc",
+            EXAMPLE_TOKEN_HEX.ljust(64, "0"),
+            EXAMPLE_TOKEN,
             id="left-aligned-32-bytes",
         ),
         pytest.param(
-            "0x62622E77D1349Face943C6e7D5c01C61465FE1dc",
-            "0x62622E77D1349Face943C6e7D5c01C61465FE1dc",
+            EXAMPLE_TOKEN,
+            EXAMPLE_TOKEN,
             id="20-bytes",
         ),
         pytest.param(

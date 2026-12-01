@@ -24,6 +24,26 @@ class BaseTplusException(Exception):
     """
 
 
+class InvalidOrderedBatchError(BaseTplusException, ValueError):
+    """An ordered batch or its run settings, refused before anything is sent."""
+
+    def __init__(self, message: str, order_id: str | None = None) -> None:
+        super().__init__(message)
+        self.order_id = order_id
+
+
+class UnlistedUserError(BaseTplusException, ValueError):
+    """A user this OMS does not list."""
+
+
+class UnreadableBalanceError(BaseTplusException, ValueError):
+    """A balance the OMS returned without a usable value."""
+
+    def __init__(self, message: str, asset_key: str) -> None:
+        super().__init__(message)
+        self.asset_key = asset_key
+
+
 class MissingClientUserError(BaseTplusException):
     """
     Raised when a user is not specified in a client when required.
@@ -35,6 +55,25 @@ class MissingClientUserError(BaseTplusException):
             message = f"{message}. Context: {context}"
 
         super().__init__(message)
+
+
+class OrderScaleError(BaseTplusException, ValueError):
+    """
+    An order price or quantity that does not convert to the book's integer units.
+    """
+
+    def __init__(self, field: str, value: object, message: str):
+        self.field = field
+        self.value = value
+        super().__init__(message)
+
+
+class InvalidPollInterval(BaseTplusException, ValueError):
+    """A poll interval that is not a positive number of seconds."""
+
+    def __init__(self, poll_interval: float):
+        self.poll_interval = poll_interval
+        super().__init__(f"poll_interval must be greater than 0 seconds, got {poll_interval}.")
 
 
 class OmsError(httpx.HTTPStatusError):
@@ -129,6 +168,8 @@ UNAUTHENTICATED_STATUS_CODES = frozenset({401, 403})
 
 # The status of a refusal that logging in again can cure. See ``is_session_rejected``.
 SESSION_REJECTED_STATUS = 401
+# The codes the OMS and the MDS give that refusal.
+_SESSION_REJECTED_CODES = frozenset({"UNAUTHORIZED", "TOKEN_EXPIRED", "TOKEN_EVICTED"})
 
 _RATE_LIMIT_CODES = frozenset({"RATE_LIMITED"})
 
@@ -156,6 +197,9 @@ _ORDER_PREFIXES = (
     "POST_ONLY",
     "FOK_",
     "IOC_",
+    "MARKET_WARMING_UP",
+    "MARKET_DEGRADED",
+    "MARKET_CIRCUIT_BREAKER",
 )
 
 
@@ -166,8 +210,11 @@ def is_unauthenticated_status(status_code: int) -> bool:
 def is_session_rejected(response: httpx.Response) -> bool:
     """Whether ``response`` refuses the session token itself, before the request ran.
 
-    Only then can a new login help. The OMS and the MDS answer a missing, unknown
-    or expired token with ``401`` and the code ``UNAUTHORIZED``. The API gateway
+    Only then can a new login help. The OMS and the MDS answer a missing or unknown
+    token with ``401`` and the code ``UNAUTHORIZED``, an expired one with
+    ``TOKEN_EXPIRED`` and one evicted by the per-user token cap with
+    ``TOKEN_EVICTED``; the last two fall back to ``UNAUTHORIZED`` once the service
+    has forgotten why the token stopped working. The API gateway
     answers ``401`` ``GATEWAY_ROUTE_CHANGED`` when the user moved to another OMS,
     and states that the request was not executed. Every other refusal would be
     repeated with a new token: a ``403`` is a missing permission, and the other
@@ -182,7 +229,7 @@ def is_session_rejected(response: httpx.Response) -> bool:
     except (ValueError, KeyError, TypeError):
         return False
 
-    if code == "UNAUTHORIZED":
+    if code in _SESSION_REJECTED_CODES:
         return True
 
     details = error.get("details")

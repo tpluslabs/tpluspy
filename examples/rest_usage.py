@@ -8,6 +8,7 @@ private history from its paired MDS without configuring either backend address.
 import asyncio
 import logging
 import os
+from decimal import Decimal
 
 import httpx
 
@@ -60,18 +61,19 @@ async def main() -> None:
         )
 
         # ---------------- create orders ----------------
+        # `Decimal` prices and quantities are whole units, scaled by the market's decimals.
         market_order = await client.create_market_order(
             asset_id=EXAMPLE_ASSET,
             side="Buy",
-            base_quantity=10,
+            base_quantity=Decimal("10"),
             fill_or_kill=False,
         )
         logger.info("Market order: %s", market_order.model_dump())
 
         limit_order = await client.create_limit_order(
             asset_id=EXAMPLE_ASSET,
-            quantity=5,
-            price=1_000,
+            quantity=Decimal("5"),
+            price=Decimal("10.00"),
             side="Sell",
             time_in_force=GTC(),
         )

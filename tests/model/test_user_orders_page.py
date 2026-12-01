@@ -86,3 +86,23 @@ def test_parse_user_orders_page_keeps_the_tplus_order_id():
 
     assert page[0].tplus_order_id == "0xa1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
     assert page[1].tplus_order_id is None
+
+
+def test_parse_user_orders_page_keeps_the_parent_order_id():
+    parent = {
+        **_historical_order(),
+        "tplus_order_id": "0xa1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+        "parent_tplus_order_id": None,
+    }
+    child = {
+        **_historical_order(),
+        "order_id": "order-2",
+        "parent_id": "order-1",
+        "tplus_order_id": "0xb2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2",
+        "parent_tplus_order_id": "0xa1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+    }
+    page = parse_user_orders_page({"orders": [parent, child, _historical_order()]})
+
+    assert page[0].parent_tplus_order_id is None
+    assert page[1].parent_tplus_order_id == "0xa1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+    assert page[2].parent_tplus_order_id is None

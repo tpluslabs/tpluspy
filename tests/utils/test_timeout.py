@@ -33,7 +33,7 @@ async def test_wait_for_condition_sleeps(mocker, waits, expected_sleeps):
     async def fetch_reading():
         return next(readings)
 
-    await wait_for_condition(refresh, fetch_reading, bool, **waits)
+    await wait_for_condition(None, fetch_reading, bool, **waits)
 
     assert [call.args[0] for call in sleep.await_args_list] == expected_sleeps
 
@@ -42,3 +42,27 @@ async def test_wait_for_condition_sleeps(mocker, waits, expected_sleeps):
 async def test_wait_for_condition_unknown_keyword():
     with pytest.raises(TypeError, match="intervall"):
         await wait_for_condition(refresh, refresh, bool, intervall=1)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "build_get_fn",
+    [
+        pytest.param(lambda readings: lambda: next(readings), id="plain-lambda"),
+        pytest.param(lambda readings: lambda: _read_async(readings), id="lambda-to-coroutine"),
+    ],
+)
+async def test_wait_for_condition_accepts_plain_and_async_callbacks(mocker, build_get_fn):
+    mocker.patch.object(timeout.asyncio, "sleep", new=mocker.AsyncMock())
+    readings = iter([False, True])
+
+    async def check_async(reading):
+        return reading
+
+    await wait_for_condition(lambda: None, build_get_fn(readings), check_async)
+
+    assert next(readings, "drained") == "drained"
+
+
+async def _read_async(readings):
+    return next(readings)

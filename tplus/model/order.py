@@ -18,6 +18,19 @@ from tplus.model.types import UserPublicKey
 logger = logging.getLogger(__name__)
 
 
+class ViewOrderStatus(str, Enum):
+    """An order's status as the OMS reports it. Mirrors `orderbook_messages::ViewOrderStatus`."""
+
+    PENDING = "Pending"
+    OPEN = "Open"
+    PARTIAL = "Partial"
+    CANCELLED = "Cancelled"
+    CLOSED = "Closed"
+    """Canceled after a partial fill."""
+
+    COMPLETED = "Completed"
+
+
 class TradeTarget(BaseModel):
     """Identifies which sub-account and balance type to use for a trade.
 
@@ -127,6 +140,17 @@ class OrderResponse(BaseModel):
     #: at admission (the position of the admitting entry in the market's replicated history);
     #: ``None`` until the orderbook admits the order.
     tplus_order_id: str | None = None
+    #: Why the order left the book: the ``reason`` of its ``Removed`` event (``Completed``,
+    #: ``Canceled``, ``Expired``, ``Rejected``, ``SelfTradePrevented``). ``None`` while the order
+    #: is live, for an order marked ``canceled`` whose ``Removed`` event has not arrived, and for
+    #: one that ended without it (refused by the orderbook at creation, for example).
+    removal_reason: str | None = None
+    #: For a take-profit or stop-loss child order, the order id of its parent order (the parent's
+    #: ``tplus_order_id``), as the orderbook states it: which of the orders placed under
+    #: ``parent_id`` this one is attached to. ``None`` for an order without a parent, until the
+    #: orderbook admits the child order, and for a child order whose parent the orderbook did not
+    #: name.
+    parent_tplus_order_id: str | None = None
     last_update_timestamp_ns: int | None
     is_immediate_or_cancel: bool | None = None
     is_fill_or_kill: bool | None = None
@@ -170,6 +194,12 @@ class HistoricalUserOrder(BaseModel):
     parent_id: str | None
     last_update_timestamp_ns: int
     tplus_order_id: str | None = None
+    #: For a take-profit or stop-loss child order, the order id of its parent order (the parent's
+    #: ``tplus_order_id``), as the orderbook stated it. ``None`` for an order without a parent,
+    #: for a child order whose parent the orderbook did not name, and for a row written before
+    #: the field.
+    parent_tplus_order_id: str | None = None
+    removal_reason: str | None = None
 
 
 def parse_orders(orders_data: list[dict[str, Any]]) -> list[OrderResponse]:
@@ -261,6 +291,10 @@ class OrderCreatedEvent(BaseOrderEvent):
     #: The order's T+ order id, ``"0x"`` and 32 lowercase hex digits, the same on every event of
     #: the order.
     tplus_order_id: str | None = None
+    #: For a take-profit or stop-loss child order, the order id of its parent order (the parent's
+    #: ``tplus_order_id``). ``None`` for an order without a parent and for a child order whose
+    #: parent the orderbook did not name.
+    parent_tplus_order_id: str | None = None
 
     @property
     def order_id(self) -> str:

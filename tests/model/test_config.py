@@ -8,7 +8,7 @@ from tplus.model.config import ChainConfig
     [
         pytest.param(1, 12_000, 4, id="ethereum"),
         pytest.param(42_161, 1_000, 15, id="arbitrum"),
-        pytest.param(143, 400, 15, id="monad"),
+        pytest.param(143, 400, 5, id="monad"),
         pytest.param(8_453, 2_000, 10, id="base"),
         pytest.param(4_663, 1_000, 40, id="robinhood"),
     ],

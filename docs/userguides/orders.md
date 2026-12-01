@@ -51,24 +51,40 @@ market = await client.get_market(asset)
 print(market.book_price_decimals, market.book_quantity_decimals)
 ```
 
+## Prices and quantities
+
+Every order method that takes a price or quantity (`max_sellable_amount`,
+`max_sellable_quantity` and trigger prices included) accepts only a `Decimal` in whole units:
+`Decimal("105400.25")` is the price of one base unit in the quote asset, `Decimal("0.15")` is
+0.15 base units. The client scales it by the market's `book_price_decimals` or
+`book_quantity_decimals`.
+
+Any other type, `int` included, is refused. A `Decimal` that does not scale to a whole `u64`
+raises `OrderScaleError` before anything is signed or sent; nothing is rounded.
+
+To send book units, build the request with
+`tplus.utils.limit_order.create_limit_order_ob_request_payload` and send it with
+`client.send_order(request)`. A replace or an amend built in book units goes through
+`client.replace_multiple_orders` or `client.amend_multiple_orders`.
+
 ## Limit orders
 
 ```{code-block} python
+from decimal import Decimal
+
 from tplus.model.limit_order import GTC, GTD, IOC
 
 resp = await client.create_limit_order(
     asset_id=asset,
-    quantity=5,
-    price=1_000,
+    quantity=Decimal("5"),
+    price=Decimal("10.00"),
     side="Buy",
     time_in_force=GTC(),  # or IOC(), GTD(expiry_ns=...)
 )
 print(resp.order_id)
 ```
 
-`quantity` and `price` are integers in the book's native units -- divide by
-`10 ** book_price_decimals` (or `book_quantity_decimals`) to get the decimal
-form.
+`quantity` and `price` follow [Prices and quantities](#prices-and-quantities).
 
 ## Market orders
 
@@ -78,7 +94,7 @@ Market orders accept either a base or quote quantity:
 resp = await client.create_market_order(
     asset_id=asset,
     side="Sell",
-    base_quantity=10,             # XOR with quote_quantity
+    base_quantity=Decimal("10"),  # XOR with quote_quantity
     fill_or_kill=False,
 )
 ```
@@ -88,8 +104,10 @@ resp = await client.create_market_order(
 `create_limit_order` and `create_market_order` accept an optional
 `trigger=...` that defers activation until the book's price crosses
 a threshold. `TriggerAbove` fires when the price crosses up through
-the level; `TriggerBelow` fires on the way down. Prices are in book
-quote-units, same as `price` everywhere else.
+the level; `TriggerBelow` fires on the way down. Trigger prices are `Decimal`
+in whole units, scaled by `book_price_decimals` like the order price. The trigger models take
+only a `Decimal` or an `int` (book units, for a prebuilt request) and refuse any other type when
+built.
 
 ```{code-block} python
 from tplus.model.order_trigger import OrderTrigger, TriggerAbove, TriggerBelow
@@ -98,10 +116,10 @@ from tplus.model.order_trigger import OrderTrigger, TriggerAbove, TriggerBelow
 await client.create_market_order(
     asset_id=asset,
     side="Sell",
-    base_quantity=10,
+    base_quantity=Decimal("10"),
     trigger=OrderTrigger(
         parent_order_id=None,
-        trigger=TriggerBelow(price=95_00),
+        trigger=TriggerBelow(price=Decimal("95.00")),
     ),
 )
 
@@ -109,12 +127,12 @@ await client.create_market_order(
 # crosses up through 105.00.
 await client.create_limit_order(
     asset_id=asset,
-    quantity=10,
-    price=110_00,
+    quantity=Decimal("10"),
+    price=Decimal("110.00"),
     side="Sell",
     trigger=OrderTrigger(
         parent_order_id=None,
-        trigger=TriggerAbove(price=105_00),
+        trigger=TriggerAbove(price=Decimal("105.00")),
     ),
 )
 ```
@@ -136,8 +154,8 @@ something resolved from a possibly-stale view.
 replaced, revision = await client.replace_order(
     original_order_id=resp.order_id,
     asset_id=asset,
-    new_quantity=6,       # effective lifetime-total quantity
-    new_price=1_050,      # effective limit price
+    new_quantity=Decimal("6"),      # effective lifetime-total quantity
+    new_price=Decimal("10.50"),     # effective limit price
 )
 # `revision` is the replacement's timestamp_ns; quote it as expected_authorization_revision
 # on a later amend_order.

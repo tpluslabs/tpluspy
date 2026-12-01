@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import os
+from decimal import Decimal
 
 from tplus.client import TplusApiClient
 from tplus.model.asset_identifier import AssetIdentifier
@@ -37,26 +38,16 @@ async def main() -> None:
         TplusApiClient(API_BASE_URL, default_user=user_b, use_ws_control=True) as client_b,
     ):
         # The market must already exist: the gateway does not forward `POST /market/create`.
-        # Fetch market details to understand the decimal scaling factors
-        market = await client_a.get_market(asset_id)
-        qty_decimals = market.book_quantity_decimals
-        price_decimals = market.book_price_decimals
-        logger.info(
-            "Market config – qty_decimals=%s price_decimals=%s", qty_decimals, price_decimals
-        )
-
-        # Helper lambdas to convert human-readable amounts to on-chain integers
-        to_qty_units = lambda qty: int(qty * (10**qty_decimals))  # noqa: E731
-        to_price_units = lambda price: int(price * (10**price_decimals))  # noqa: E731
-
+        # Prices and quantities are `Decimal` whole units; the client scales them by the
+        # market's decimals.
         # -------------------------------------------------------------------
         # 1) USER A places a LIMIT SELL at a fixed price
         # -------------------------------------------------------------------
-        human_qty = 0.01  # e.g. 0.01 ETH
-        human_price = 3400.0  # e.g. 3 400 USDC
+        quantity = Decimal("0.01")  # e.g. 0.01 ETH
+        price = Decimal("3400")  # e.g. 3 400 USDC
         limit_response = await client_a.create_limit_order(
-            quantity=to_qty_units(human_qty),
-            price=to_price_units(human_price),
+            quantity=quantity,
+            price=price,
             side="Sell",
             asset_id=asset_id,
         )
@@ -67,7 +58,7 @@ async def main() -> None:
         # -------------------------------------------------------------------
         market_response = await client_b.create_market_order(
             side="Buy",
-            base_quantity=to_qty_units(human_qty),
+            base_quantity=quantity,
             asset_id=asset_id,
         )
         logger.info("Market order response (User B): %s", market_response)

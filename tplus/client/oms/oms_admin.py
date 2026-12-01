@@ -38,32 +38,56 @@ class OmsAdminClient(AuthenticatedClient):
         reply says whether the book was ``CREATED`` or ``ALREADY_EXISTED``; a new book also
         sends the market maker a ``SyncBookCreated`` account event.
         """
+        body = self._signed_sync_book_action(
+            b"oms.admin.create_sync_book.v1", user, asset_id, operator_secret, timestamp_ns, nonce
+        )
+        resp = await self._post("admin/sync-book", json_data=body, requires_auth=False)
+        return CreateSyncBookResponse.model_validate(resp)
+
+    async def close_sync_book(
+        self,
+        user: "UserType",
+        asset_id: int | AssetIdentifier | str,
+        operator_secret: str,
+        timestamp_ns: int | None = None,
+        nonce: int | None = None,
+    ) -> None:
+        """Request closure of the maker's sync book on this market. Quotes cancel asynchronously."""
+        body = self._signed_sync_book_action(
+            b"oms.admin.close_sync_book.v1", user, asset_id, operator_secret, timestamp_ns, nonce
+        )
+        await self._post("admin/sync-book/close", json_data=body, requires_auth=False)
+
+    @staticmethod
+    def _signed_sync_book_action(
+        domain: bytes,
+        user: "UserType",
+        asset_id: int | AssetIdentifier | str,
+        operator_secret: str,
+        timestamp_ns: int | None,
+        nonce: int | None,
+    ) -> dict:
         ts = time.time_ns() if timestamp_ns is None else timestamp_ns
         request_nonce = time.time_ns() if nonce is None else nonce
         user_id = to_user_public_key(user)
         asset = canonical_asset_id(asset_id)
         payload = (
-            b"oms.admin.create_sync_book.v1"
+            domain
             + request_nonce.to_bytes(8, "big")
             + ts.to_bytes(8, "big")
             + bytes.fromhex(user_id)
             + asset.encode()
         )
         signature = sign_operator_payload(payload, load_operator_sk(operator_secret))
-        resp = await self._post(
-            "admin/sync-book",
-            json_data={
-                "inner": {
-                    "timestamp_ns": ts,
-                    "nonce": request_nonce,
-                    "asset_id": asset,
-                    "user_id": user_id,
-                },
-                "signature": signature,
+        return {
+            "inner": {
+                "timestamp_ns": ts,
+                "nonce": request_nonce,
+                "asset_id": asset,
+                "user_id": user_id,
             },
-            requires_auth=False,
-        )
-        return CreateSyncBookResponse.model_validate(resp)
+            "signature": signature,
+        }
 
     async def list_suspended_withdrawals(self) -> dict:
         """Every user whose withdrawals the clearing engine has suspended, oldest first.

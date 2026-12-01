@@ -1,8 +1,10 @@
 from decimal import Decimal
 from enum import Enum
+from typing import Any
 
-from pydantic import BaseModel
+from pydantic import BaseModel, model_validator
 
+from tplus.model._timestamps import with_millisecond_aliases
 from tplus.model.asset_identifier import AssetIdentifier
 
 
@@ -19,6 +21,12 @@ class TickerOpenInterest(BaseModel):
     long: Decimal | None = None
     short: Decimal | None = None
     timestamp_ns: int
+    timestamp_ms: int
+
+    @model_validator(mode="before")
+    @classmethod
+    def _with_milliseconds(cls, value: Any) -> Any:
+        return with_millisecond_aliases(value, (("timestamp_ns", "timestamp_ms"),))
 
     @property
     def total_open_interest(self) -> Decimal | None:
@@ -59,6 +67,12 @@ class Ticker(BaseModel):
     price_change_24h: Decimal | None = None
     price_change_pct_24h: Decimal | None = None
     timestamp_ns: int
+    timestamp_ms: int
+
+    @model_validator(mode="before")
+    @classmethod
+    def _with_milliseconds(cls, value: Any) -> Any:
+        return with_millisecond_aliases(value, (("timestamp_ns", "timestamp_ms"),))
 
 
 def parse_tickers(data: list[dict]) -> list[Ticker]:

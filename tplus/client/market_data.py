@@ -14,7 +14,6 @@ from tplus.model.klines import (
     KlinesPage,
     Timebar,
     parse_klines_page,
-    parse_timebars,
 )
 from tplus.model.open_interest import OpenInterest, parse_open_interest
 from tplus.model.order import UserOrdersPage, parse_user_orders_page
@@ -471,7 +470,7 @@ class MarketDataClient(AuthenticatedClient):
     async def stream_klines(self, asset_id: AssetIdentifier) -> AsyncIterator[Timebar]:
         """Candlestick (kline) updates for `asset_id`."""
         async for kline in self._stream_ws(
-            f"/klines/diff/{asset_id}", parse_timebars, requires_auth=False
+            f"/klines/diff/{asset_id}", Timebar.model_validate, requires_auth=False
         ):
             yield kline
 

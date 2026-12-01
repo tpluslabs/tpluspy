@@ -1,8 +1,9 @@
 from decimal import Decimal
 from typing import Any, Literal, overload
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
+from tplus.model._timestamps import with_millisecond_aliases
 from tplus.model.asset_identifier import AssetIdentifier
 from tplus.model.pagination import PageContinuation
 
@@ -14,8 +15,14 @@ class Trade(BaseModel):
     price: Decimal
     quantity: Decimal
     timestamp_ns: int
+    timestamp_ms: int
     buyer_is_maker: bool = Field(..., description="True if the buyer was the maker")
     status: Literal["Confirmed", "Finalized", "Rollbacked"] = "Finalized"
+
+    @model_validator(mode="before")
+    @classmethod
+    def _with_milliseconds(cls, value: Any) -> Any:
+        return with_millisecond_aliases(value, (("timestamp_ns", "timestamp_ms"),))
 
 
 class UserTrade(BaseModel):
@@ -88,6 +95,7 @@ def parse_trades(data: list[dict]) -> list[Trade]:
             quantity=Decimal(item["quantity"]),
             timestamp_ns=int(item["timestamp_ns"]),
             buyer_is_maker=item.get("buyer_is_maker", item.get("is_maker", False)),
+            **({"timestamp_ms": item["timestamp_ms"]} if "timestamp_ms" in item else {}),
             status=item.get("status", "Finalized"),
         )
         for item in data

@@ -1,5 +1,7 @@
 import os
+import re
 from collections.abc import Callable
+from decimal import Decimal
 
 import click
 from eth_pydantic_types.hex.bytes import HexBytes32
@@ -8,6 +10,7 @@ from tplus.utils.universe import DEV_UNIVERSE_ENVIRONMENT, Universe, build_dev_u
 
 TPLUS_DEFAULT_BLOCKCHAIN_NETWORK_ENV_VAR = "TPLUS_DEFAULT_BLOCKCHAIN_NETWORK"
 TPLUS_DEFAULT_BLOCKCHAIN_NETWORK = "arbitrum:sepolia:"
+DECIMAL_PATTERN = re.compile(r"[0-9]+(\.[0-9]+)?")
 
 
 def tplus_network_option() -> Callable:
@@ -189,3 +192,29 @@ def asset_data_options() -> Callable:
         return command
 
     return decorate
+
+
+class DecimalParamType(click.ParamType):
+    """A non-negative decimal number in whole units, such as `1.5`; yields a `Decimal`."""
+
+    name = "decimal"
+
+    def convert(self, value, param, ctx) -> Decimal:
+        if isinstance(value, Decimal):
+            return value
+
+        if not DECIMAL_PATTERN.fullmatch(value):
+            self.fail(f"{value!r} is not a decimal number in whole units, e.g. 1.5", param, ctx)
+
+        return Decimal(value)
+
+
+def order_quantity_option(**kwargs) -> Callable:
+    kwargs.setdefault("required", True)
+    kwargs.setdefault("help", "Base quantity in whole units, e.g. 1.5.")
+    return click.option("--quantity", type=DecimalParamType(), **kwargs)
+
+
+def order_price_option(**kwargs) -> Callable:
+    kwargs.setdefault("help", "Price in whole units, e.g. 1.5.")
+    return click.option("--price", type=DecimalParamType(), **kwargs)

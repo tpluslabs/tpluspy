@@ -1,6 +1,4 @@
-# For generating order_ids
 import asyncio
-import base64
 import contextlib
 import json
 import time
@@ -29,6 +27,7 @@ from tplus.model.batch_order import (
     BatchCreateOrderRequestResponse,
     BatchReplaceOrderRequest,
     BatchReplaceOrderRequestResponse,
+    CancelAllOrdersResponse,
     SingleOrderStatusFromBatch,
     parse_batch_amend_response,
     parse_batch_order_response,
@@ -60,7 +59,14 @@ from tplus.model.order import (
     parse_order_event,
     parse_orders,
 )
-from tplus.model.order_id import validate_order_id
+from tplus.model.order_id import generate_order_id, validate_order_id
+from tplus.model.order_params import (
+    AmendOrderParams,
+    LimitOrderParams,
+    MarketOrderParams,
+    ReplaceOrderParams,
+    validate_slippage_caps,
+)
 from tplus.model.order_trigger import OrderTrigger, TriggerAbove, TriggerBelow
 from tplus.model.position import (
     PositionResponse,
@@ -158,6 +164,11 @@ def encode_control_frame(
     return f'{{"request_id":{json.dumps(request_id)},"data":{{{json.dumps(variant)}:{body}}}}}'
 
 
+def _batch_item_key(request_id: str, variant: str, asset_id: str, order_id: str) -> str:
+    """The pending-control key of one batch item: its batch's request id and its order."""
+    return f"item:{request_id}:{variant}:{asset_id}:{order_id}"
+
+
 # How many bulk cancels a control connection keeps the per-order responses of; the
 # oldest are dropped so a long-running bot does not grow.
 _CONTROL_HISTORY_LIMIT = 1000
@@ -165,6 +176,15 @@ _CONTROL_HISTORY_LIMIT = 1000
 
 class OrderBookClient(AuthenticatedClient):
     """Client for HTTP + WebSocket interactions with the OMS.
+
+    Order prices, trigger prices and quantities: a ``Decimal`` is in whole units
+    (``Decimal("105400.25")`` quote per base unit, ``Decimal("0.15")`` base units) and is scaled
+    by the market's ``book_price_decimals`` or ``book_quantity_decimals``. Any other type, or a
+    value that does not scale to a whole ``u64``, raises :class:`~tplus.exceptions.OrderScaleError`.
+    To send book units, build the request yourself and pass it to :meth:`send_order`.
+    :class:`~tplus.model.order_trigger.TriggerAbove` and ``TriggerBelow`` take only a ``Decimal``
+    or an ``int``. An ``int`` trigger price is book units for a prebuilt request, and these methods
+    refuse it.
 
     Extra keyword-arguments for the underlying ``websockets.connect`` call can
     be supplied via *websocket_kwargs*; this lets tests tweak
@@ -196,7 +216,12 @@ class OrderBookClient(AuthenticatedClient):
         self._control_responses: dict[str, list[ControlOrderResponse]] = {}
         # Optional user callback for control channel state updates
         self._on_control_state: Callable[[str], None] | None = None
-        self._last_user_action_nonce_ms: int = 0
+        self._last_user_action_nonce: int = 0
+
+    @property
+    def uses_ws_control(self) -> bool:
+        """Whether create, replace, amend and cancel go over the ``/control`` WebSocket."""
+        return self._use_ws_control
 
     @cached_property
     def assets(self) -> AssetRegistryClient:
@@ -281,27 +306,28 @@ class OrderBookClient(AuthenticatedClient):
     async def create_market_order(
         self,
         side: str,
-        base_quantity: int | None = None,
-        quote_quantity: int | None = None,
+        base_quantity: Decimal | None = None,
+        quote_quantity: Decimal | None = None,
         fill_or_kill: bool = False,
         asset_id: AssetIdentifier | None = None,
         order_id: str | None = None,
         target: TradeTarget | None = None,
         max_trading_fees_rate: int | None = None,
         trigger: OrderTrigger | None = None,
-        max_sellable_amount: int | None = None,
-        max_sellable_quantity: int | None = None,
+        max_sellable_amount: Decimal | None = None,
+        max_sellable_quantity: Decimal | None = None,
         user: "UserLike | None" = None,
     ) -> OrderOperationResponse:
         """Create a market order.
 
-        Either ``base_quantity`` or ``quote_quantity`` should be supplied
-        (not both). Quantities are integers in the book's native units.
+        Either ``base_quantity`` or ``quote_quantity`` should be supplied (not both).
+
+        Prices, trigger prices and quantities are ``Decimal`` in whole units.
 
         Args:
             side: ``"Buy"`` or ``"Sell"``.
-            base_quantity: Quantity expressed in base-asset units.
-            quote_quantity: Quantity expressed in quote-asset units.
+            base_quantity: Quantity of the base asset.
+            quote_quantity: Quantity of the quote asset.
             fill_or_kill: If True, the entire order must fill or be cancelled.
             asset_id: Asset to trade.
             order_id: Optional caller-supplied order id. When omitted, tpluspy
@@ -326,23 +352,32 @@ class OrderBookClient(AuthenticatedClient):
         # TODO: Fix the signature of this method so that `asset_id` is required.
         asset_id_unwrapped: AssetIdentifier = asset_id  # type: ignore
 
-        if max_sellable_amount is not None and base_quantity is None:
-            raise ValueError("max_sellable_amount requires base_quantity")
-        if max_sellable_quantity is not None and quote_quantity is None:
-            raise ValueError("max_sellable_quantity requires quote_quantity")
-
-        order_id = validate_order_id(
-            order_id or str(base64.b64encode(uuid.uuid4().bytes).decode("ascii"))
+        validate_slippage_caps(
+            base_quantity, quote_quantity, max_sellable_amount, max_sellable_quantity
         )
+
+        order_id = validate_order_id(order_id or generate_order_id())
         market = await self.get_market(asset_id_unwrapped)
         base_qty_model = (
-            MarketBaseQuantity(quantity=base_quantity, max_sellable_amount=max_sellable_amount)
+            MarketBaseQuantity(
+                quantity=market.to_book_quantity(base_quantity, "base_quantity"),
+                max_sellable_amount=(
+                    market.to_book_price(max_sellable_amount, "max_sellable_amount")
+                    if max_sellable_amount is not None
+                    else None
+                ),
+            )
             if base_quantity is not None
             else None
         )
         quote_qty_model = (
             MarketQuoteQuantity(
-                quantity=quote_quantity, max_sellable_quantity=max_sellable_quantity
+                quantity=market.to_book_price(quote_quantity, "quote_quantity"),
+                max_sellable_quantity=(
+                    market.to_book_quantity(max_sellable_quantity, "max_sellable_quantity")
+                    if max_sellable_quantity is not None
+                    else None
+                ),
             )
             if quote_quantity is not None
             else None
@@ -358,26 +393,25 @@ class OrderBookClient(AuthenticatedClient):
             base_quantity=base_qty_model,
             quote_quantity=quote_qty_model,
             fill_or_kill=fill_or_kill,
-            trigger=trigger,
+            trigger=trigger.to_book_units(market) if trigger is not None else None,
             target=target,
             max_trading_fees_rate=max_trading_fees_rate,
         )
         self.logger.debug(
             f"Sending Market Order (Asset {asset_id}): BaseQty={base_quantity}, QuoteQty={quote_quantity}, Side={side}, FOK={fill_or_kill}, OrderID={order_id}"
         )
-        if self._use_ws_control:
-            payload = {"CreateOrderRequest": ob_request_payload}
-            ws_resp = await self._control_ws_send(payload, expected_order_id=order_id, timeout=15.0)
-            return self._extract_operation_response(ws_resp)
-        resp = await self._post(
-            "/orders/create", json_data=ob_request_payload.model_dump(), user=user
-        )
-        return OrderOperationResponse.model_validate(resp)
+        return await self.send_order(ob_request_payload, user=user)
+
+    async def create_market_order_from_params(
+        self, params: MarketOrderParams, user: "UserLike | None" = None
+    ) -> OrderOperationResponse:
+        """Create the market order ``params`` describes, as :meth:`create_market_order` does."""
+        return await self.create_market_order(**dict(params), user=user)
 
     async def create_limit_order(
         self,
-        quantity: int,
-        price: int,
+        quantity: Decimal,
+        price: Decimal,
         side: str,
         time_in_force: GTC | GTD | IOC | None = None,
         asset_id: AssetIdentifier | None = None,
@@ -390,9 +424,11 @@ class OrderBookClient(AuthenticatedClient):
     ) -> OrderOperationResponse:
         """Create a limit order.
 
+        Prices, trigger prices and quantities are ``Decimal`` in whole units.
+
         Args:
-            quantity: Order quantity in the book's base-asset units.
-            price: Limit price in the book's quote-asset units.
+            quantity: Order quantity of the base asset.
+            price: Limit price in the quote asset per base unit.
             side: ``"Buy"`` or ``"Sell"``.
             time_in_force: One of :class:`GTC`, :class:`IOC`, or :class:`GTD`.
                 Defaults to GTC if omitted.
@@ -431,18 +467,49 @@ class OrderBookClient(AuthenticatedClient):
         self.logger.debug(
             f"Sending Limit Order (Asset {asset_id}): Qty={quantity}, Price={price}, Side={side}, OrderID={order_id}"
         )
+        return await self.send_order(signed_message, user=user)
+
+    async def create_limit_order_from_params(
+        self, params: LimitOrderParams, user: "UserLike | None" = None
+    ) -> OrderOperationResponse:
+        """Create the limit order ``params`` describes, as :meth:`create_limit_order` does."""
+        return await self.create_limit_order(**dict(params), user=user)
+
+    async def send_order(
+        self, create_order_request: CreateOrderRequest, user: "UserLike | None" = None
+    ) -> OrderOperationResponse:
+        """Send one signed order built in book units, unchanged.
+
+        Args:
+            create_order_request: The signed request, for example from
+                :func:`~tplus.utils.limit_order.create_limit_order_ob_request_payload`.
+            user: The user authenticating the REST request. Defaults to the client's user.
+
+        Returns:
+            The :class:`OrderOperationResponse` from the OMS.
+
+        Note:
+            When ``use_ws_control=True`` was passed to the constructor, the request is sent
+            over the ``/control`` WebSocket; otherwise it is sent as ``POST /orders/create``.
+        """
+        user = self._resolve_user(user=user)
         if self._use_ws_control:
-            payload = {"CreateOrderRequest": signed_message}
-            ws_resp = await self._control_ws_send(payload, expected_order_id=order_id, timeout=15.0)
+            payload = {"CreateOrderRequest": create_order_request}
+            ws_resp = await self._control_ws_send(
+                payload, expected_order_id=create_order_request.order.order_id, timeout=15.0
+            )
             return self._extract_operation_response(ws_resp)
-        resp = await self._post("/orders/create", json_data=signed_message.model_dump(), user=user)
+
+        resp = await self._post(
+            "/orders/create", json_data=create_order_request.model_dump(), user=user
+        )
         return OrderOperationResponse.model_validate(resp)
 
     async def prepare_limit_order_request(
         self,
         asset_id,
-        price,
-        quantity,
+        price: Decimal,
+        quantity: Decimal,
         side,
         target,
         time_in_force,
@@ -452,15 +519,17 @@ class OrderBookClient(AuthenticatedClient):
         user: "UserLike | None" = None,
         reduce_only: bool = False,
     ):
+        """Build and sign one limit order without sending it, for :meth:`send_multiple_orders`.
+
+        Prices, trigger prices and quantities are ``Decimal`` in whole units.
+        """
         user = self._resolve_user(user=user)
         asset_id_unwrapped: AssetIdentifier = asset_id  # type: ignore
-        order_id = validate_order_id(
-            order_id or str(base64.b64encode(uuid.uuid4().bytes).decode("ascii"))
-        )
+        order_id = validate_order_id(order_id or generate_order_id())
         market = await self.get_market(asset_id_unwrapped)
         signed_message = create_limit_order_ob_request_payload(
-            quantity=quantity,
-            price=price,
+            quantity=market.to_book_quantity(quantity),
+            price=market.to_book_price(price),
             side=side,
             signer=user,
             book_quantity_decimals=market.book_quantity_decimals,
@@ -470,15 +539,15 @@ class OrderBookClient(AuthenticatedClient):
             time_in_force=time_in_force,
             target=target,
             max_trading_fees_rate=max_trading_fees_rate,
-            trigger=trigger,
+            trigger=trigger.to_book_units(market) if trigger is not None else None,
             reduce_only=reduce_only,
         )
         return order_id, signed_message
 
     async def create_sync_taker_order(
         self,
-        quantity: int,
-        price: int,
+        quantity: Decimal,
+        price: Decimal,
         side: str,
         asset_id: AssetIdentifier,
         order_id: str | None = None,
@@ -497,9 +566,11 @@ class OrderBookClient(AuthenticatedClient):
         ``/sync/pending-fills`` and executes it through its registered executor. The
         main-book share fills as regular fills.
 
+        Prices and quantities are ``Decimal`` in whole units.
+
         Args:
-            quantity: Order quantity in the book's base-asset units.
-            price: Limit price in the book's quote-asset units.
+            quantity: Order quantity of the base asset.
+            price: Limit price in the quote asset per base unit.
             side: ``"Buy"`` or ``"Sell"``.
             asset_id: Asset to trade.
             order_id: Optional caller-supplied order id.
@@ -507,13 +578,11 @@ class OrderBookClient(AuthenticatedClient):
                 Sync takers must select a nonzero account.
         """
         user = self._resolve_user(user=user)
-        order_id = validate_order_id(
-            order_id or str(base64.b64encode(uuid.uuid4().bytes).decode("ascii"))
-        )
+        order_id = validate_order_id(order_id or generate_order_id())
         market = await self.get_market(asset_id)
         signed_message = create_sync_taker_order_ob_request_payload(
-            quantity=quantity,
-            price=price,
+            quantity=market.to_book_quantity(quantity),
+            price=market.to_book_price(price),
             side=side,
             signer=user,
             book_quantity_decimals=market.book_quantity_decimals,
@@ -546,8 +615,8 @@ class OrderBookClient(AuthenticatedClient):
 
     async def create_sync_quote_order(
         self,
-        quantity: int,
-        price: int,
+        quantity: Decimal,
+        price: Decimal,
         side: str,
         asset_id: AssetIdentifier,
         order_id: str | None = None,
@@ -559,15 +628,15 @@ class OrderBookClient(AuthenticatedClient):
 
         ``time_in_force`` is :class:`~tplus.model.sync_order.SyncGTC` (the default) or
         :class:`~tplus.model.sync_order.SyncGTD`.
+
+        Prices and quantities are ``Decimal`` in whole units.
         """
         user = self._resolve_user(user=user)
-        order_id = validate_order_id(
-            order_id or str(base64.b64encode(uuid.uuid4().bytes).decode("ascii"))
-        )
+        order_id = validate_order_id(order_id or generate_order_id())
         market = await self.get_market(asset_id)
         signed_message = create_sync_quote_order_ob_request_payload(
-            quantity=quantity,
-            price=price,
+            quantity=market.to_book_quantity(quantity),
+            price=market.to_book_price(price),
             side=side,
             signer=user,
             book_quantity_decimals=market.book_quantity_decimals,
@@ -581,6 +650,13 @@ class OrderBookClient(AuthenticatedClient):
         return OrderOperationResponse.model_validate(resp)
 
     async def send_multiple_orders(self, create_order_requests: list[CreateOrderRequest]):
+        """Create several orders in one request (``POST /orders/batch-create``).
+
+        Over the control WebSocket the server acks once and streams one
+        ``CreateOrderResponse`` per order; they are gathered into the same response shape.
+        There, a batch naming one market and client order id twice raises
+        :class:`ValueError` before anything is sent.
+        """
         request = BatchCreateOrderRequest(orders=create_order_requests)
         if self._use_ws_control:
             return await self._control_ws_send_batch(request)
@@ -594,8 +670,8 @@ class OrderBookClient(AuthenticatedClient):
         self,
         original_order_id: str,
         asset_id: AssetIdentifier,
-        new_quantity: int,
-        new_price: int,
+        new_quantity: Decimal,
+        new_price: Decimal,
         new_trigger: TriggerAbove | TriggerBelow | None = None,
         user: "UserLike | None" = None,
         additional_signers: "list[UserLike] | None" = None,
@@ -603,6 +679,8 @@ class OrderBookClient(AuthenticatedClient):
         """Build and sign one replace without sending it, for :meth:`replace_multiple_orders`.
 
         Takes the same arguments as :meth:`replace_order`; see there for their meaning.
+
+        Prices, trigger prices and quantities are ``Decimal`` in whole units.
         """
         user = self._resolve_user(user=user)
         validate_order_id(original_order_id)
@@ -611,9 +689,15 @@ class OrderBookClient(AuthenticatedClient):
             original_order_id=original_order_id,
             asset_identifier=asset_id,
             signer=user,
-            new_price=new_price,
-            new_quantity=new_quantity,
-            new_trigger=new_trigger,
+            new_price=market.to_book_price(new_price, "new_price", "replace_multiple_orders"),
+            new_quantity=market.to_book_quantity(
+                new_quantity, "new_quantity", "replace_multiple_orders"
+            ),
+            new_trigger=(
+                new_trigger.to_book_units(market, "replace_multiple_orders")
+                if new_trigger is not None
+                else None
+            ),
             book_price_decimals=market.book_price_decimals,
             book_quantity_decimals=market.book_quantity_decimals,
             additional_signers=additional_signers,
@@ -718,6 +802,18 @@ class OrderBookClient(AuthenticatedClient):
         )
         return BatchCancelResponse.model_validate(response)
 
+    async def cancel_all_orders(self, user: "UserLike | None" = None) -> CancelAllOrdersResponse:
+        """Cancel every open order of the user in every market, answering before they land."""
+        response = await self._delete("/orders/cancel-all", user=user)
+        return CancelAllOrdersResponse.model_validate(response)
+
+    async def cancel_all_orders_for_asset(
+        self, asset_id: AssetIdentifier, user: "UserLike | None" = None
+    ) -> CancelAllOrdersResponse:
+        """Cancel every open order of the user in one market, answering before they land."""
+        response = await self._delete(f"/orders/cancel-all/{asset_id}", user=user)
+        return CancelAllOrdersResponse.model_validate(response)
+
     async def cancel_orders_via_control(
         self,
         order_ids: list[str],
@@ -793,29 +889,27 @@ class OrderBookClient(AuthenticatedClient):
         self,
         original_order_id: str,
         asset_id: AssetIdentifier,
-        new_quantity: int,
-        new_price: int,
+        new_quantity: Decimal,
+        new_price: Decimal,
         new_trigger: TriggerAbove | TriggerBelow | None = None,
         user: "UserLike | None" = None,
         additional_signers: "list[UserLike] | None" = None,
+        request_timestamp_ns: int | None = None,
     ) -> tuple[OrderOperationResponse, int]:
-        """Replace an existing open order, signing its complete effective terms.
+        """Replace an existing open order, signing its complete terms, quantity and price both.
 
-        Both ``new_quantity`` and ``new_price`` are **required**: the signed replacement
-        binds the full effective order line, and the server never fills an omitted term from
-        its own view. To change one field, read the order first and pass its current value
-        for the other — that keeps the signed terms an explicit, auditable decision rather
-        than something inferred from a possibly-stale server-side view.
+        Prices, trigger prices and quantities are ``Decimal`` in whole units.
 
         Args:
             original_order_id: ID of the order to replace. Must still be open.
             asset_id: Asset the order belongs to.
-            new_quantity: Effective **lifetime-total** quantity in base-asset units — the
-                whole order line as originally signed, not the remaining unfilled part.
-            new_price: Effective limit price in quote-asset units.
+            new_quantity: Effective lifetime-total quantity of the base asset, filled part
+                included.
+            new_price: Effective limit price in the quote asset per base unit.
             new_trigger: Effective trigger state. ``None`` means the order has no trigger; a
                 replacement on a trigger order must restate the trigger to keep it.
             additional_signers: Optional cosigners that also sign the replace payload.
+            request_timestamp_ns: The order's revision once the replace applies. Defaults to now.
 
         Returns:
             The :class:`OrderOperationResponse` from the OMS, and the replacement's
@@ -829,12 +923,19 @@ class OrderBookClient(AuthenticatedClient):
             original_order_id=original_order_id,
             asset_identifier=asset_id,
             signer=user,
-            new_price=new_price,
-            new_quantity=new_quantity,
-            new_trigger=new_trigger,
+            new_price=market.to_book_price(new_price, "new_price", "replace_multiple_orders"),
+            new_quantity=market.to_book_quantity(
+                new_quantity, "new_quantity", "replace_multiple_orders"
+            ),
+            new_trigger=(
+                new_trigger.to_book_units(market, "replace_multiple_orders")
+                if new_trigger is not None
+                else None
+            ),
             book_price_decimals=market.book_price_decimals,
             book_quantity_decimals=market.book_quantity_decimals,
             additional_signers=additional_signers,
+            request_timestamp_ns=request_timestamp_ns,
         )
         self.logger.debug(
             f"Sending Replace Order for original OrderID {original_order_id} (Asset {asset_id}): "
@@ -858,30 +959,41 @@ class OrderBookClient(AuthenticatedClient):
             result = OrderOperationResponse.model_validate(resp)
         return result, signed_message.request.timestamp_ns
 
+    async def replace_order_from_params(
+        self,
+        params: ReplaceOrderParams,
+        user: "UserLike | None" = None,
+        additional_signers: "list[UserLike] | None" = None,
+        request_timestamp_ns: int | None = None,
+    ) -> tuple[OrderOperationResponse, int]:
+        """Replace an order with the terms ``params`` describes, as :meth:`replace_order` does."""
+        return await self.replace_order(
+            **dict(params),
+            user=user,
+            additional_signers=additional_signers,
+            request_timestamp_ns=request_timestamp_ns,
+        )
+
     async def amend_order(
         self,
         order_id: str,
         asset_id: AssetIdentifier,
-        new_quantity: int,
+        new_quantity: Decimal,
         expected_authorization_revision: int | None = None,
         user: "User | None" = None,
+        request_timestamp_ns: int | None = None,
     ) -> OrderOperationResponse:
-        """Amend a resting order's quantity, without signing new terms.
+        """Lower a resting order's lifetime-total quantity, without signing new terms.
 
-        An amend carries no signature and no price, so it may only **reduce** the order's
-        lifetime-total quantity — raising it would increase exposure the user never
-        authorized, and needs :meth:`replace_order` instead. Reducing to zero is a
-        cancellation and is rejected; use :meth:`cancel_order`.
+        Prices and quantities are ``Decimal`` in whole units.
 
         Args:
             order_id: ID of the order to amend. Must still be open.
             asset_id: Asset the order belongs to.
-            new_quantity: New **lifetime-total** quantity in base-asset units — the whole
-                order line, filled part included, not the remaining unfilled part.
-            expected_authorization_revision: The revision the order is expected to be on:
-                the timestamp of the last replace or amend, or ``None`` if it still rests on
-                its original signed terms. The book rejects the amend with 409 if the order
-                has moved on since, so an amend computed against stale terms cannot apply.
+            new_quantity: New lifetime-total quantity of the base asset, filled part included.
+            expected_authorization_revision: The timestamp of the order's last replace or
+                amend, or ``None`` for its original terms. A stale revision is refused.
+            request_timestamp_ns: The order's revision once the amend applies. Defaults to now.
 
         Returns:
             The :class:`OrderOperationResponse` from the OMS.
@@ -893,6 +1005,7 @@ class OrderBookClient(AuthenticatedClient):
             new_quantity,
             expected_authorization_revision=expected_authorization_revision,
             user=user,
+            request_timestamp_ns=request_timestamp_ns,
         )
         self.logger.debug(
             f"Sending Amend Order for OrderID {order_id} (Asset {asset_id}): New Qty={new_quantity}"
@@ -905,17 +1018,31 @@ class OrderBookClient(AuthenticatedClient):
         resp = await self._patch("/orders/amend", json_data=payload, user=user)
         return OrderOperationResponse.model_validate(resp)
 
+    async def amend_order_from_params(
+        self,
+        params: AmendOrderParams,
+        user: "User | None" = None,
+        request_timestamp_ns: int | None = None,
+    ) -> OrderOperationResponse:
+        """Amend an order to the terms ``params`` describes, as :meth:`amend_order` does."""
+        return await self.amend_order(
+            **dict(params), user=user, request_timestamp_ns=request_timestamp_ns
+        )
+
     async def prepare_amend_order_request(
         self,
         order_id: str,
         asset_id: AssetIdentifier,
-        new_quantity: int,
+        new_quantity: Decimal,
         expected_authorization_revision: int | None = None,
         user: "User | None" = None,
+        request_timestamp_ns: int | None = None,
     ) -> dict[str, Any]:
         """Build one amend without sending it, for :meth:`amend_multiple_orders`.
 
         Takes the same arguments as :meth:`amend_order`; see there for their meaning.
+
+        Prices and quantities are ``Decimal`` in whole units.
         """
         user = self._resolve_user(user=user)
         validate_order_id(order_id)
@@ -924,9 +1051,12 @@ class OrderBookClient(AuthenticatedClient):
             order_id=order_id,
             asset_identifier=asset_id,
             user_id=user.public_key,
-            new_quantity=new_quantity,
+            new_quantity=market.to_book_quantity(
+                new_quantity, "new_quantity", "amend_multiple_orders"
+            ),
             book_quantity_decimals=market.book_quantity_decimals,
             expected_authorization_revision=expected_authorization_revision,
+            request_timestamp_ns=request_timestamp_ns,
         )
 
     async def amend_multiple_orders(
@@ -1016,10 +1146,15 @@ class OrderBookClient(AuthenticatedClient):
         return parse_positions_page(data)
 
     async def get_user_orders(
-        self, user: UserType | None = None, *, page: int | None = None, limit: int | None = None
+        self,
+        user: UserType | None = None,
+        *,
+        page: int | None = None,
+        limit: int | None = None,
+        open_only: bool | None = None,
     ) -> tuple[list[OrderResponse], dict[str, Any]]:
         """
-        Get orders for the authenticated user, newest first.
+        Get orders for the authenticated user, newest first, only the open ones with ``open_only``.
         Returns `(orders, raw_page)` where `raw_page` carries pagination metadata.
         Returns empty results if user is not yet known to the OMS.
         """
@@ -1027,7 +1162,9 @@ class OrderBookClient(AuthenticatedClient):
         endpoint = f"/orders/user/{public_key}"
         self.logger.debug(f"Getting Orders for user {public_key}")
         try:
-            response_data = await self._get(endpoint, params=page_params(page, limit), user=user)
+            response_data = await self._get(
+                endpoint, params=page_params(page, limit, open_only=open_only), user=user
+            )
         except NotFoundError:
             return [], {}
 
@@ -1204,7 +1341,7 @@ class OrderBookClient(AuthenticatedClient):
                             continue
 
                     payload = frame.order_payload
-                    if payload is not None and not self._resolve_order(payload):
+                    if payload is not None and not self._resolve_order(frame.request_id, payload):
                         self._collect_response(frame.request_id, payload)
                 except Exception as err:
                     # Ignore malformed messages; futures will timeout
@@ -1268,6 +1405,9 @@ class OrderBookClient(AuthenticatedClient):
         """Keep a per-order response nothing awaited under the bulk cancel it answers, if any."""
         responses = self._control_responses.get(request_id or "")
         if responses is None:
+            self.logger.debug(
+                f"Dropping a control response that answers no pending request: request_id={request_id}"
+            )
             return
         response = ControlOrderResponse.from_payload(payload)
         if response is not None:
@@ -1286,18 +1426,23 @@ class OrderBookClient(AuthenticatedClient):
 
         return True
 
-    def _resolve_order(self, payload: dict[str, Any]) -> bool:
-        """Complete the future keyed by the order named in *payload*, returning whether one was.
+    def _resolve_order(self, request_id: str | None, payload: dict[str, Any]) -> bool:
+        """Complete the batch item *payload* answers, returning whether one was pending.
 
-        Batch responses stay order-keyed because one request id fans out into one
-        terminal response per submitted order.
+        A batch's request id fans out into one terminal response per submitted order, so
+        an item is keyed by the request id and the order: the order tells a batch's items
+        apart, the request id tells apart two batches that name one order.
         """
+        if request_id is None:
+            return False
         key_parts = self._control_response_order_id(payload)
         if key_parts is None:
             return False
 
         variant, asset_id, order_id = key_parts
-        fut = self._pending_control.pop(f"{variant}:{asset_id}:{order_id}", None)
+        fut = self._pending_control.pop(
+            _batch_item_key(request_id, variant, asset_id, order_id), None
+        )
         if fut is not None and not fut.done():
             fut.set_result(payload)
             return True
@@ -1364,17 +1509,28 @@ class OrderBookClient(AuthenticatedClient):
 
         The server acks once with ``submitted`` and then streams one
         ``CreateOrderResponse`` event per order. We register a future per order id
-        (keyed exactly like a single create) and gather all per-order outcomes into
-        the same :class:`BatchCreateOrderRequestResponse` shape the REST path returns.
+        and gather all per-order outcomes into the same
+        :class:`BatchCreateOrderRequestResponse` shape the REST path returns.
+
+        Raises :class:`ValueError` before sending when two orders share a market and
+        client order id: the OMS would answer both under the batch's request id, so their
+        replies could not be told apart.
         """
         dumped = request.model_dump()
+        items = [
+            (order["order"]["base_asset"], order["order"]["order_id"]) for order in dumped["orders"]
+        ]
+        seen: set[tuple[str, str]] = set()
+        for asset_id, order_id in items:
+            if (asset_id, order_id) in seen:
+                raise ValueError(
+                    f"Batch create names order {order_id} on market {asset_id} more than once"
+                )
+            seen.add((asset_id, order_id))
         statuses = await self._control_ws_send_batch_items(
             "BatchCreateRequest",
             dumped,
-            [
-                (order["order"]["base_asset"], order["order"]["order_id"])
-                for order in dumped["orders"]
-            ],
+            items,
             "CreateOrderResponse",
             timeout=timeout,
         )
@@ -1434,8 +1590,8 @@ class OrderBookClient(AuthenticatedClient):
         """Send ``{wire_tag: dumped}`` and gather one ``response_variant`` per item.
 
         ``items`` lists each item's ``(asset_id, order_id)``; a future is registered per
-        item, keyed exactly like the corresponding single request, and the per-item
-        outcomes are returned in submission order.
+        item under the batch's request id and the order, and the per-item outcomes are
+        returned in submission order.
         """
         await self._ensure_control_ws()
         if not self._control_ws:
@@ -1443,23 +1599,25 @@ class OrderBookClient(AuthenticatedClient):
 
         loop = asyncio.get_running_loop()
         request_id = uuid.uuid4().hex
-        pending: list[tuple[str, asyncio.Future]] = []
-        for asset_id, order_id in items:
-            key = f"{response_variant}:{asset_id}:{order_id}"
-            fut: asyncio.Future = loop.create_future()
-            self._pending_control[key] = fut
-            pending.append((key, fut))
-
-        self._pending_control_batches[request_id] = [fut for _, fut in pending]
-        await self._control_ws.send(
-            json.dumps(
-                {
-                    "request_id": request_id,
-                    "data": {wire_tag: dumped},
-                }
+        pending: list[tuple[str, asyncio.Future]] = [
+            (
+                _batch_item_key(request_id, response_variant, asset_id, order_id),
+                loop.create_future(),
             )
-        )
+            for asset_id, order_id in items
+        ]
         try:
+            for key, fut in pending:
+                self._pending_control[key] = fut
+            self._pending_control_batches[request_id] = [fut for _, fut in pending]
+            await self._control_ws.send(
+                json.dumps(
+                    {
+                        "request_id": request_id,
+                        "data": {wire_tag: dumped},
+                    }
+                )
+            )
             results = await asyncio.wait_for(
                 asyncio.gather(*(fut for _, fut in pending)), timeout=timeout
             )
@@ -2035,7 +2193,7 @@ class OrderBookClient(AuthenticatedClient):
             "transfer_asset": str(transfer_asset),
             "transfer_amount": str(transfer_amount),
             "target_account_type": target_account_type,
-            "nonce": self._next_user_action_nonce() if nonce is None else nonce,
+            "nonce": self.resolve_user_action_nonce(nonce),
         }
         self.logger.debug(f"Transfer request: {inner}")
         signing_payload = json.dumps(inner, separators=(",", ":"))
@@ -2077,7 +2235,7 @@ class OrderBookClient(AuthenticatedClient):
                 "asset": str(token),
                 "amount": str(amount),
             },
-            "nonce": self._next_user_action_nonce() if nonce is None else nonce,
+            "nonce": self.resolve_user_action_nonce(nonce),
         }
         signature, additional_signers = user.signing_parts(json.dumps(inner, separators=(",", ":")))
         return {
@@ -2124,7 +2282,7 @@ class OrderBookClient(AuthenticatedClient):
             "user": user.public_key,
             "account": account,
             "asset": int(str(asset)),
-            "nonce": self._next_user_action_nonce() if nonce is None else nonce,
+            "nonce": self.resolve_user_action_nonce(nonce),
         }
 
         self.logger.debug(f"Preparing clear position request: {inner}")
@@ -2137,13 +2295,21 @@ class OrderBookClient(AuthenticatedClient):
         }
         return payload
 
-    def _next_user_action_nonce(self) -> int:
+    def resolve_user_action_nonce(self, nonce: int | None) -> int:
+        """``nonce``, or a generated one; later generated nonces stay above either."""
+        if nonce is None:
+            return self.next_user_action_nonce()
+
+        self._last_user_action_nonce = max(self._last_user_action_nonce, nonce)
+        return nonce
+
+    def next_user_action_nonce(self) -> int:
         now_ms = time.time_ns() // 1_000_000
-        self._last_user_action_nonce_ms = max(
-            self._last_user_action_nonce_ms + 1,
+        self._last_user_action_nonce = max(
+            self._last_user_action_nonce + 1,
             now_ms,
         )
-        return self._last_user_action_nonce_ms
+        return self._last_user_action_nonce
 
     async def _send_clear_position_request(self, payload):
         self.logger.debug(f"Sending clear position request. Payload is: {payload}")

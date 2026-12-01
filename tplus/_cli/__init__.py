@@ -7,6 +7,8 @@ from pathlib import Path
 
 import click
 
+from tplus.exceptions import OmsError
+
 LOG_DIR = Path.home() / ".tplus" / "cli" / "logs"
 LOG_FILE = "tplus.log"
 LOG_MAX_BYTES = 1_000_000
@@ -16,6 +18,7 @@ _CORE_COMMANDS = {
     "accounts": "tplus._cli.accounts:accounts",
     "assets": "tplus._cli.assets:assets",
     "balance": "tplus._cli.balance:balance",
+    "batch": "tplus._cli.batch:batch",
     "debug": "tplus._cli.debug:debug",
     "decimals": "tplus._cli.decimals:decimals",
     "env": "tplus._cli.env:env",
@@ -84,6 +87,12 @@ class LazyGroup(click.Group):
             return cmd
 
         return super().get_command(ctx, cmd_name)
+
+    def invoke(self, ctx):
+        try:
+            return super().invoke(ctx)
+        except OmsError as err:
+            raise click.ClickException(f"{err}") from err
 
 
 def _build_subcommands() -> dict[str, str]:

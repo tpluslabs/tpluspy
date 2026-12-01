@@ -1,5 +1,8 @@
 import asyncio
 import json
+from collections.abc import Coroutine
+from decimal import Decimal
+from typing import Any, TypeVar
 
 import click
 
@@ -13,9 +16,20 @@ from tplus.cli_tools import (
     echo_with_pager,
     ignore_ssl_option,
     no_pager_option,
+    order_price_option,
+    order_quantity_option,
     output_format_option,
     render,
 )
+from tplus.exceptions import OrderScaleError
+
+T = TypeVar("T")
+
+ORDER_OPTION_BY_FIELD = {
+    "price": "--price",
+    "quantity": "--quantity",
+    "base_quantity": "--quantity",
+}
 
 
 @click.group()
@@ -40,16 +54,16 @@ def orders():
     default="limit",
     show_default=True,
 )
-@click.option("--quantity", type=int, required=True, help="Base quantity (scaled int).")
-@click.option("--price", type=int, help="Price (scaled int). Required for limit orders.")
+@order_quantity_option()
+@order_price_option(help="Price in whole units, e.g. 1.5. Required for limit orders.")
 @pass_cli_context
 def _place(
     cli_ctx: CLIContext,
     asset_id: str,
     side: str,
     order_type: str,
-    quantity: int,
-    price: int | None,
+    quantity: Decimal,
+    price: Decimal | None,
 ):
     """Place a new order."""
     from tplus.model.asset_identifier import AssetIdentifier
@@ -61,15 +75,22 @@ def _place(
         if price is None:
             raise click.UsageError("--price is required for limit orders.")
 
-        response = asyncio.run(
+        response = _run_order_request(
             client.create_limit_order(quantity=quantity, price=price, side=side, asset_id=asset)
         )
     else:
-        response = asyncio.run(
+        response = _run_order_request(
             client.create_market_order(side=side, base_quantity=quantity, asset_id=asset)
         )
 
     click.echo(response.model_dump_json(indent=2))
+
+
+def _run_order_request(request: Coroutine[Any, Any, T]) -> T:
+    try:
+        return asyncio.run(request)
+    except OrderScaleError as err:
+        raise click.BadParameter(f"{err}", param_hint=ORDER_OPTION_BY_FIELD.get(err.field)) from err
 
 
 @orders.command("cancel")
@@ -94,20 +115,19 @@ def _cancel(cli_ctx: CLIContext, order_id: str, asset_id: str):
 @tplus_account_option()
 @click.argument("order_id")
 @click.option("--asset", "asset_id", required=True, help="Asset identifier.")
-@click.option(
-    "--quantity",
-    type=int,
-    required=True,
-    help="Effective lifetime-total base quantity after the replace.",
+@order_quantity_option(
+    help="Effective lifetime-total base quantity after the replace, in whole units, e.g. 1.5."
 )
-@click.option("--price", type=int, required=True, help="Effective price after the replace.")
+@order_price_option(
+    required=True, help="Effective price after the replace, in whole units, e.g. 1.5."
+)
 @pass_cli_context
 def _replace(
     cli_ctx: CLIContext,
     order_id: str,
     asset_id: str,
-    quantity: int,
-    price: int,
+    quantity: Decimal,
+    price: Decimal,
 ):
     """Replace ORDER_ID with new parameters.
 
@@ -117,7 +137,7 @@ def _replace(
     from tplus.model.asset_identifier import AssetIdentifier
 
     client = cli_ctx.orderbook_client()
-    response, _revision = asyncio.run(
+    response, _revision = _run_order_request(
         client.replace_order(
             original_order_id=order_id,
             asset_id=AssetIdentifier(asset_id),

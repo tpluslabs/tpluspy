@@ -5,6 +5,7 @@ from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.asymmetric.utils import Prehashed, encode_dss_signature
 
+from tests.conftest import EXAMPLE_TOKEN_ADDRESS32, EXAMPLE_TOKEN_HEX
 from tplus.client.oms.oms_admin import OmsAdminClient, canonical_asset_id
 from tplus.model.asset_identifier import AssetIdentifier
 from tplus.model.sync_book import CreateSyncBookStatus
@@ -13,6 +14,7 @@ from tplus.utils.operator import load_operator_sk
 from tplus.utils.user import User
 
 MM = UserPublicKey("ab" * 32)
+EXAMPLE_TOKEN_ASSET_ID = f"{EXAMPLE_TOKEN_ADDRESS32}@00000000000000a4b1"
 
 
 @pytest.mark.anyio
@@ -36,8 +38,16 @@ async def test_create_sync_book_parses_the_reply(build_client, wire, status):
 
 
 @pytest.mark.anyio
-async def test_operator_create_sync_book_signs_the_oms_layout(mocker, operator_secret):
-    """The signed bytes mirror ``OperatorCreateSyncBookRequest::signing_payload`` in the OMS."""
+@pytest.mark.parametrize(
+    ("action", "path", "domain"),
+    [
+        ("create", "admin/sync-book", b"oms.admin.create_sync_book.v1"),
+        ("close", "admin/sync-book/close", b"oms.admin.close_sync_book.v1"),
+    ],
+)
+async def test_operator_sync_book_signs_the_oms_layout(
+    mocker, operator_secret, action, path, domain
+):
     client = OmsAdminClient("http://example.com")
     request = mocker.patch.object(
         client,
@@ -47,21 +57,20 @@ async def test_operator_create_sync_book_signs_the_oms_layout(mocker, operator_s
         ),
     )
 
-    response = await client.create_sync_book(
-        MM, AssetIdentifier("200"), operator_secret, timestamp_ns=2, nonce=1
-    )
+    if action == "create":
+        response = await client.create_sync_book(
+            MM, AssetIdentifier("200"), operator_secret, timestamp_ns=2, nonce=1
+        )
+        assert response.status == CreateSyncBookStatus.CREATED
+    else:
+        await client.close_sync_book(
+            MM, AssetIdentifier("200"), operator_secret, timestamp_ns=2, nonce=1
+        )
 
-    assert response.status == CreateSyncBookStatus.CREATED
-    assert request.call_args.args[:2] == ("POST", "admin/sync-book")
+    assert request.call_args.args[:2] == ("POST", path)
     body = request.call_args.kwargs["json_data"]
     assert body["inner"] == {"timestamp_ns": 2, "nonce": 1, "asset_id": "200", "user_id": MM}
-    expected = (
-        b"oms.admin.create_sync_book.v1"
-        + (1).to_bytes(8, "big")
-        + (2).to_bytes(8, "big")
-        + bytes.fromhex(MM)
-        + b"200"
-    )
+    expected = domain + (1).to_bytes(8, "big") + (2).to_bytes(8, "big") + bytes.fromhex(MM) + b"200"
     signature = bytes.fromhex(body["signature"])
     der = encode_dss_signature(
         int.from_bytes(signature[:32], "big"), int.from_bytes(signature[32:], "big")
@@ -75,14 +84,8 @@ async def test_operator_create_sync_book_signs_the_oms_layout(mocker, operator_s
 CANONICAL = [
     ("0200", "200"),
     (200, "200"),
-    (
-        "62622E77D1349Face943C6e7D5c01C61465FE1dc@00000000000000a4b1",
-        "62622e77d1349face943c6e7d5c01c61465fe1dc000000000000000000000000@00000000000000a4b1",
-    ),
-    (
-        "62622E77D1349FACE943C6E7D5C01C61465FE1DC000000000000000000000000@00000000000000A4B1",
-        "62622e77d1349face943c6e7d5c01c61465fe1dc000000000000000000000000@00000000000000a4b1",
-    ),
+    (f"{EXAMPLE_TOKEN_HEX}@00000000000000a4b1", EXAMPLE_TOKEN_ASSET_ID),
+    (EXAMPLE_TOKEN_ASSET_ID.upper(), EXAMPLE_TOKEN_ASSET_ID),
 ]
 
 

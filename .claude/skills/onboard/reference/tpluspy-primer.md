@@ -140,18 +140,20 @@ Prefer scripts for anything multi-step or programmatic — re-derive the `User` 
 
 ## A first order, end to end
 
-Quantities and prices are **integers in the book's native units** (decimals come
-from `get_market`). Find a real `asset_id` with `tplus markets list`, then:
+Quantities and prices are **`Decimal` in whole units**; the client scales them by the
+market's decimals. Find a real `asset_id` with `tplus markets list`, then:
 
 ```python
+from decimal import Decimal
+
 from tplus.model.asset_identifier import AssetIdentifier
 from tplus.model.limit_order import GTC
 
 asset = AssetIdentifier("<id from `tplus markets list`>")
 await client.get_market(asset)  # inspect book_price_decimals / book_quantity_decimals
 resp = await client.create_limit_order(
-    quantity=1,
-    price=1,
+    quantity=Decimal("1"),
+    price=Decimal("1"),
     side="Buy",
     time_in_force=GTC(post_only=True),
     asset_id=asset,
@@ -167,8 +169,8 @@ await client.cancel_order(resp.order_id, asset)
   For display names only, `tplus.asset_metadata` contains a local risk-params
   snapshot for canonical production indexes and known `address@chain` aliases.
   Read `docs/userguides/asset-identifiers.md`.
-- **Quantities & prices are integers in the book's native units.** Convert with
-  `tplus.utils.amount` / `tplus.utils.decimals`; decimals come from `get_market`.
+- **Order quantities & prices are `Decimal` in whole units.** An `int` raises
+  `OrderScaleError`; to send book units, build the request and use `send_order`.
 - **Time-in-force:** `from tplus.model.limit_order import GTC, GTD, IOC`.
 - **Errors:** catch the specific class from `tplus` (`AuthError`, `NotFoundError`,
   `OmsError`, `OrderRejected`, `RateLimitError`, `ServerError`). Many reads return

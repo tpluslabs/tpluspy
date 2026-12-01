@@ -1,6 +1,9 @@
 from decimal import Decimal
+from typing import Literal
 
 from pydantic import BaseModel, Field
+
+from tplus.model.types import ChainID
 
 
 class Spot(BaseModel):
@@ -29,6 +32,48 @@ class Margin(BaseModel):
     margin_positions: dict[str, MarginPosition]
 
 
+class TokenReservation(BaseModel):
+    """A token amount a settlement lock holds, taken from the token balances"""
+
+    type: Literal["token"]
+    token: str
+    """Chain-qualified token address, on the chain the settlement lock names."""
+    amount: Decimal | None
+
+
+class SpotReservation(BaseModel):
+    """A spot amount a settlement lock holds, taken from the canonical spot balances"""
+
+    type: Literal["spot"]
+    asset: str
+    amount: Decimal | None
+
+
+class ReservedMarginSide(BaseModel):
+    """Credits and liabilities a settlement lock holds on one side of a margin position"""
+
+    credits: Decimal | None
+    liabilities: Decimal | None
+
+
+class MarginReservation(BaseModel):
+    """A margin position a settlement lock holds, taken from the margin positions"""
+
+    type: Literal["margin"]
+    asset: str
+    base: ReservedMarginSide
+    quote: ReservedMarginSide
+
+
+class SettlementLock(BaseModel):
+    """Represents a settlement lock: the inventory reserved for one approved settlement"""
+
+    chain_id: ChainID
+    nonce: int
+    expiry_ns: int
+    reserved: TokenReservation | SpotReservation | MarginReservation = Field(discriminator="type")
+
+
 class UserAccount(BaseModel):
     """Represents a single user account: Combination of spot and margin accounts"""
 
@@ -37,6 +82,8 @@ class UserAccount(BaseModel):
     token_liabilities: dict[str, Decimal | None] | None = None
     spot_canonical_balances: Spot
     margin: Margin
+    settlement_locks: list[SettlementLock] | None = None
+    """Settlement locks in ascending order of chain id, then nonce; ``None`` for funding."""
 
 
 class UserInventory(BaseModel):
@@ -76,6 +123,7 @@ def parse_user_inventory(data: dict) -> UserInventory:
             token_liabilities=account_data.get("token_liabilities"),
             spot_canonical_balances=spot,
             margin=margin,
+            settlement_locks=account_data.get("settlement_locks"),
         )
 
     return UserInventory(

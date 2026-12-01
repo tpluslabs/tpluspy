@@ -1,7 +1,6 @@
 import pytest
 
 from tplus.model.asset_identifier import AssetIdentifier
-from tplus.model.chain_address import ChainAddress
 
 
 class TestAssetIdentifier:
@@ -9,55 +8,25 @@ class TestAssetIdentifier:
         asset_id = AssetIdentifier("0")
         actual = f"{asset_id}"
         assert actual == "0"
+        assert f"{AssetIdentifier('0200')}" == "200"
 
-    def test_address_str(self):
+    def test_address_str(self, example_token_address32):
         """
         Shows it automatically pads and utilizes an asset address str.
         """
-        raw_str = (
-            "62622e77d1349face943c6e7d5c01c61465fe1dc000000000000000000000000@00000000000000a4b1"
-        )
+        raw_str = f"{example_token_address32}@00000000000000a4b1"
         asset_id = AssetIdentifier(raw_str)
         actual = asset_id.model_dump()
         assert actual == raw_str
 
-    def test_address_str_unpadded_address(self):
+    def test_address_str_unpadded_address(self, example_token_hex, example_token_address32):
         """
         Shows it automatically pads and utilizes an asset address str.
         """
-        raw_str = "62622E77D1349Face943C6e7D5c01C61465FE1dc@00000000000000a4b1"
+        raw_str = f"{example_token_hex}@00000000000000a4b1"
         asset_id = AssetIdentifier(raw_str)
         actual = asset_id.model_dump()
-        expected = (
-            "62622e77d1349face943c6e7d5c01c61465fe1dc000000000000000000000000@00000000000000a4b1"
-        )
-        assert actual == expected
-
-    def test_address_str_unpadded_chain(self):
-        """
-        Shows it automatically pads and utilizes an asset address str.
-        """
-        raw_str = (
-            "62622e77d1349face943c6e7d5c01c61465fe1dc000000000000000000000000@00000000000000a4b1"
-        )
-        asset_id = AssetIdentifier(raw_str)
-        actual = asset_id.model_dump()
-        expected = (
-            "62622e77d1349face943c6e7d5c01c61465fe1dc000000000000000000000000@00000000000000a4b1"
-        )
-        assert actual == expected
-
-    def test_address_str_unpadded_both_sides(self):
-        """
-        Shows it automatically pads and utilizes an asset address str.
-        """
-        raw_str = "62622E77D1349Face943C6e7D5c01C61465FE1dc@00000000000000a4b1"
-        asset_id = AssetIdentifier(raw_str)
-        actual = asset_id.model_dump()
-        expected = (
-            "62622e77d1349face943c6e7d5c01c61465fe1dc000000000000000000000000@00000000000000a4b1"
-        )
-        assert actual == expected
+        assert actual == f"{example_token_address32}@00000000000000a4b1"
 
     def test_address_chain_str_full_circle(self):
         addr = "0x0000000000000000000000000000000000000000"
@@ -110,31 +79,27 @@ class TestAssetIdentifier:
         )
         assert data == expected
 
-    def test_address_str_missing_chain_raises(self):
+    def test_address_str_missing_chain_raises(self, example_token):
         with pytest.raises(ValueError):
-            AssetIdentifier("0x62622E77D1349Face943C6e7D5c01C61465FE1dc")
+            AssetIdentifier(example_token)
 
     def test_word_string_raises(self):
         with pytest.raises(ValueError):
             AssetIdentifier("TestToken")
 
-    def test_contains(self):
-        addr = "62622E77D1349Face943C6e7D5c01C61465FE1dc"
-        long_addr = f"{addr}000000000000000000000000"
-        asset_id = AssetIdentifier(f"{addr}@00000000000000a4b1")
-        assert addr in asset_id
-        assert bytes.fromhex(addr) in asset_id
+    def test_contains(self, example_token_hex):
+        long_addr = f"{example_token_hex}000000000000000000000000"
+        asset_id = AssetIdentifier(f"{example_token_hex}@00000000000000a4b1")
+        assert example_token_hex in asset_id
+        assert bytes.fromhex(example_token_hex) in asset_id
         assert long_addr in asset_id
         assert bytes.fromhex(long_addr) in asset_id
 
-    def test_chain_id_too_small(self):
-        raw_str = "62622E77D1349Face943C6e7D5c01C61465FE1dc@a4b1"
+    def test_chain_id_too_small(self, example_token_hex):
+        raw_str = f"{example_token_hex}@a4b1"
         with pytest.raises(ValueError):
             _ = AssetIdentifier(raw_str)
 
-    def test_validate_from_chain_address(self):
-        address = ChainAddress.from_str(
-            "62622E77D1349Face943C6e7D5c01C61465FE1dc@000000000000aa36a7"
-        )
-        asset = AssetIdentifier.model_validate(address)
-        assert asset == address
+    def test_validate_from_chain_address(self, example_token_sepolia_asset):
+        asset = AssetIdentifier.model_validate(example_token_sepolia_asset)
+        assert asset == example_token_sepolia_asset

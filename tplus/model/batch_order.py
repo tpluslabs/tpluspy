@@ -90,6 +90,14 @@ class BatchCancelResponse(BaseModel):
     failures: list[str] | None = None
 
 
+class CancelAllOrdersResponse(BaseModel):
+    """Outcome of a cancel-all, answered before the cancels land."""
+
+    status: BatchCancelStatus
+    failures: list[str] | None = None
+    """Markets whose cancel-all could not be dispatched, set when ``status`` is ``partial``."""
+
+
 class BatchCancelSubmission(BaseModel):
     """The ``submitted`` acknowledgement of a ``BatchCancelRequest`` on the ``/control`` channel.
 

@@ -39,7 +39,7 @@ def user_dir(tmp_path, monkeypatch):
     return data
 
 
-@pytest.fixture
+@pytest.fixture(scope="session")
 def runner():
     return CliRunner()
 
@@ -73,7 +73,7 @@ def settler_user(runner, cli_env):
     return UserManager().load("settler")
 
 
-@pytest.fixture
+@pytest.fixture(scope="session")
 def tplus_cli(runner):
     from tplus._cli import cli
 

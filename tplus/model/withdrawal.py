@@ -1,7 +1,8 @@
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Annotated, Literal
 
 from pydantic import BaseModel, Field, field_serializer
 
+from tplus.model.approval import WithdrawalApproval
 from tplus.model.asset_identifier import Address32, AssetAddress, AssetIdentifier
 from tplus.model.multisig import AdditionalSigner
 from tplus.model.types import UserPublicKey
@@ -182,3 +183,43 @@ class QueuedTransfer(BaseModel):
     requested_principal: str
     filled_principal: str
     status: TransferDelayed | TransferFilling = Field(discriminator="type")
+
+
+class WithdrawalAwaitingSignature(BaseModel):
+    """A withdrawal whose funding tokens are locked and which has no approval yet."""
+
+    type: Literal["awaiting_signature"]
+
+
+class WithdrawalApproved(BaseModel):
+    """A withdrawal with approvals available for the on-chain withdrawal."""
+
+    type: Literal["approved"]
+    approvals: list[WithdrawalApproval]
+    """Approvals over one signed payload, one per clearing engine that answered; it can hold
+    fewer than the deposit contract's withdrawal quorum."""
+
+
+WithdrawalStatus = Annotated[
+    WithdrawalAwaitingSignature | WithdrawalApproved, Field(discriminator="type")
+]
+"""Where a withdrawal is in signing."""
+
+
+class QueuedWithdrawal(BaseModel):
+    """One row of a user's withdrawal status."""
+
+    user: UserPublicKey
+    """Whose funds the withdrawal locks."""
+
+    asset: AssetAddress
+    amount: int
+    """The requested amount, in 1e18 canonical units."""
+
+    nonce: int
+    """The withdrawal nonce, counted per user and chain."""
+
+    target: Address32
+    """The address the deposit contract pays."""
+
+    status: WithdrawalStatus

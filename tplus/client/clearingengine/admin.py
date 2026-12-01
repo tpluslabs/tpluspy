@@ -41,6 +41,10 @@ class AdminClient(BaseClearingEngineClient):
         response = await self._get("admin/checkpoint/root")
         return response.get("root")
 
+    async def force_checkpoint(self) -> None:
+        """Admin-only API: make the clearing engine take a checkpoint now (debug builds only)."""
+        await self._post("admin/checkpoint/force")
+
     async def modify_user_inventory(
         self,
         user: "UserPublicKey",

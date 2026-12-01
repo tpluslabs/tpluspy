@@ -1038,6 +1038,9 @@ class DepositVault(TPlusContract):
 
         return self.contract.withdrawalCounts(user)
 
+    def get_withdrawal_quorum(self) -> int:
+        return self.contract.withdrawalQuorum()
+
     def deposit(
         self,
         user: UserPublicKey,

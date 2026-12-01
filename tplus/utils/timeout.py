@@ -1,4 +1,5 @@
 import asyncio
+import inspect
 import time
 from collections.abc import Awaitable, Callable
 from typing import Any
@@ -8,9 +9,9 @@ DEFAULT_WAIT_NS = NANOS_PER_SECOND
 
 
 async def wait_for_condition(
-    update_fn: Callable[[], Awaitable[None]],
-    get_fn: Callable[[], Awaitable[Any]],
-    check_fn: Callable[[Any], bool],
+    update_fn: Callable[[], Awaitable[None] | None] | None,
+    get_fn: Callable[[], Awaitable[Any] | Any],
+    check_fn: Callable[[Any], Awaitable[bool] | bool],
     *,
     timeout: int = 10,
     initial_wait_ns: int = DEFAULT_WAIT_NS,
@@ -19,12 +20,14 @@ async def wait_for_condition(
     **kwargs: Any,
 ) -> None:
     """
-    Repeatedly calls `update_fn` then `get_fn` until `check_fn` returns True
+    Repeatedly calls `update_fn`, when given, then `get_fn` until `check_fn` returns True
     or timeout is reached.
 
+    Each callback may be a plain or an async function, or a lambda returning an awaitable.
+
     Args:
-        update_fn: async function to run each iteration (e.g. refresh state).
-        get_fn: async function that fetches the current state.
+        update_fn: function to run each iteration (e.g. refresh state), or ``None``.
+        get_fn: function that fetches the current state.
         check_fn: function that checks whether the condition is satisfied.
         timeout: maximum number of seconds to wait.
         initial_wait_ns: nanoseconds to wait after the first check.
@@ -49,12 +52,18 @@ async def wait_for_condition(
     wait_ns = initial_wait_ns
 
     while time.monotonic() - start <= timeout:
-        await update_fn()
-        result = await get_fn()
-        if check_fn(result):
+        if update_fn is not None:
+            await _resolve(update_fn())
+
+        result = await _resolve(get_fn())
+        if await _resolve(check_fn(result)):
             return
 
         await asyncio.sleep(wait_ns / NANOS_PER_SECOND)
         wait_ns = inc_wait_ns
 
     raise TimeoutError(error_msg)
+
+
+async def _resolve(value: Any) -> Any:
+    return await value if inspect.isawaitable(value) else value

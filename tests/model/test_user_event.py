@@ -79,7 +79,7 @@ class TestParseUserEvent:
                 "user": "ab" * 32,
                 "asset": "1",
                 "amount": "1500000000000000000",
-                "chain_id": "1",
+                "chain_id": "000000000000000001",
                 "deposit_nonce": 42,
                 "timestamp_ns": 7,
             }
@@ -161,7 +161,7 @@ def test_withdrawal_expired_decodes():
                 "user": "ab" * 32,
                 "asset": "2",
                 "amount": "10",
-                "chain_id": "chain",
+                "chain_id": "000000000000000001",
                 "withdrawal_nonce": 3,
                 "timestamp_ns": 10,
             }
@@ -181,7 +181,7 @@ def test_signature_hint_decodes():
                 "user": "ab" * 32,
                 "asset": "11" * 32,
                 "amount": "10",
-                "chain_id": "chain",
+                "chain_id": "000000000000000001",
                 "withdrawal_nonce": 3,
                 "valid_until_secs": 123,
                 "timestamp_ns": 10,

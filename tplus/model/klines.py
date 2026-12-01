@@ -3,8 +3,9 @@ from decimal import Decimal
 from enum import Enum
 from typing import Any
 
-from pydantic import BaseModel
+from pydantic import BaseModel, model_validator
 
+from tplus.model._timestamps import with_millisecond_aliases
 from tplus.model.pagination import PageContinuation
 
 
@@ -51,6 +52,19 @@ class Timebar(BaseModel):
 
     open_timestamp_ns: int
     close_timestamp_ns: int
+    open_timestamp_ms: int
+    close_timestamp_ms: int
+
+    @model_validator(mode="before")
+    @classmethod
+    def _with_milliseconds(cls, value: Any) -> Any:
+        return with_millisecond_aliases(
+            value,
+            (
+                ("open_timestamp_ns", "open_timestamp_ms"),
+                ("close_timestamp_ns", "close_timestamp_ms"),
+            ),
+        )
 
     @property
     def open_datetime(self) -> datetime.datetime:
@@ -72,6 +86,12 @@ class KlinesPage(PageContinuation):
 
     items: list[Timebar]
     truncated_before_ns: int | None = None
+    truncated_before_ms: int | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _with_milliseconds(cls, value: Any) -> Any:
+        return with_millisecond_aliases(value, (("truncated_before_ns", "truncated_before_ms"),))
 
 
 def parse_timebars(data: list[dict[str, Any]]) -> list[Timebar]:
@@ -86,6 +106,11 @@ def parse_timebars(data: list[dict[str, Any]]) -> list[Timebar]:
                 volume=Decimal(item["volume"]),
                 open_timestamp_ns=int(item["open_timestamp_ns"]),
                 close_timestamp_ns=int(item["close_timestamp_ns"]),
+                **{
+                    key: item[key]
+                    for key in ("open_timestamp_ms", "close_timestamp_ms")
+                    if key in item
+                },
             )
             for item in data
         ]
@@ -105,4 +130,9 @@ def parse_klines_page(data: dict[str, Any] | list[dict[str, Any]]) -> KlinesPage
         has_next_page=bool(data.get("has_next_page", False)),
         next_page=data.get("next_page"),
         truncated_before_ns=data.get("truncated_before_ns"),
+        **(
+            {"truncated_before_ms": data["truncated_before_ms"]}
+            if "truncated_before_ms" in data
+            else {}
+        ),
     )

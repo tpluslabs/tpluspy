@@ -456,7 +456,8 @@ class TestAuthenticatedClient:
         assert child._auth_cache_scope() == "http://localhost:3032/market-data"
 
     @pytest.mark.anyio
-    async def test_request_retries_once_after_401(self):
+    @pytest.mark.parametrize("code", ["UNAUTHORIZED", "TOKEN_EXPIRED", "TOKEN_EVICTED"])
+    async def test_request_retries_once_after_401(self, code):
         user = User()
         auth_calls = 0
         data_calls = 0
@@ -478,7 +479,7 @@ class TestAuthenticatedClient:
             if path == "/data":
                 data_calls += 1
                 if data_calls == 1:
-                    return httpx.Response(401, json=SESSION_REJECTED)
+                    return httpx.Response(401, json={"error": {"code": code}})
                 return httpx.Response(200, json={"ok": True})
             return httpx.Response(404)
 

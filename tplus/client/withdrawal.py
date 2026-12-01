@@ -1,6 +1,7 @@
 from tplus.client.auth import AuthenticatedClient
 from tplus.exceptions import OmsError
 from tplus.model.withdrawal import (
+    QueuedWithdrawal,
     ResumeWithdrawalsRequest,
     WithdrawalRequest,
 )
@@ -49,12 +50,12 @@ class WithdrawalClient(AuthenticatedClient):
             reason = response.get("details") or "Resuming withdrawals failed"
             raise RuntimeError(str(reason))
 
-    async def get_withdrawal_status(self, user: str) -> list[dict]:
+    async def get_withdrawal_status(self, user: str) -> list[QueuedWithdrawal]:
         result = await self._get(
             f"withdrawal/status/{user}", request_timeout=_QUEUE_HTTP_TIMEOUT_SEC
         )
         if isinstance(result, list):
-            return result
+            return [QueuedWithdrawal.model_validate(row) for row in result]
         if isinstance(result, dict) and "error" in result:
             raise RuntimeError(result["error"])
         self.logger.error(f"Unknown result format for withdrawal queue response: {result}.")

@@ -206,7 +206,45 @@ async def test_get_markets_parses_page():
     page = await client.get_markets(page=2, limit=50)
     assert page[0].max_leverage == "3.77"
     assert len(page[0].fee_schedule.global_) == 1
+    assert page[0].fee_schedule.funding_fee_tiers is None
     assert captured == [{"page": 2, "limit": 50}]
+
+
+@pytest.mark.anyio
+async def test_get_markets_parses_funding_fee_tiers():
+    market = {
+        "asset_id": "1",
+        "book_price_decimals": 2,
+        "book_quantity_decimals": 4,
+        "fee_schedule": {
+            "global": [],
+            "per_asset": [],
+            "funding_fee_tiers": [
+                {"min_oi_usd": "0", "discount": 0},
+                {"min_oi_usd": "1000000000000000000000000", "discount": 200000},
+            ],
+        },
+    }
+    without_tiers = {**market, "asset_id": "2"}
+    without_tiers["fee_schedule"] = {"global": [], "per_asset": [], "funding_fee_tiers": []}
+    envelope = {
+        "markets": [market, without_tiers],
+        "total_markets": 2,
+        "page": 1,
+        "limit": 50,
+        "total_pages": 1,
+        "cursor_size": 2,
+        "has_next_page": False,
+        "next_page": None,
+    }
+    client, _ = _client_returning(envelope)
+    page = await client.get_markets(page=1, limit=50)
+    tiers = page[0].fee_schedule.funding_fee_tiers
+    assert [(tier.min_oi_usd, tier.discount) for tier in tiers] == [
+        (0, 0),
+        (1_000_000 * 10**18, 200_000),
+    ]
+    assert page[1].fee_schedule.funding_fee_tiers == []
 
 
 @pytest.mark.anyio

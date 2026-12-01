@@ -52,12 +52,12 @@ def _build_manager(approvals: list[SettlementApproval]) -> SettlementManager:
     return manager
 
 
-@pytest.fixture
-def settle_args():
+@pytest.fixture(scope="session")
+def settle_args(example_token_address32, example_usd_token_address32):
     return {
-        "asset_in": "62622e77d1349face943c6e7d5c01c61465fe1dc000000000000000000000000",
+        "asset_in": example_token_address32,
         "amount_in": Amount(amount=1_000_000, decimals=6),
-        "asset_out": "11fe4b6ae13d2a6055c8d9cf65c55bac32b5d844000000000000000000000000",
+        "asset_out": example_usd_token_address32,
         "amount_out": Amount(amount=500_000, decimals=6),
     }
 
@@ -100,7 +100,7 @@ async def test_back_to_back_settlements_get_distinct_nonces(back_to_back_manager
 @pytest.mark.parametrize("explicit", [True, False])
 async def test_funding_settlement_rejected_before_nonce_lookup(manager, settle_args, explicit):
     if explicit:
-        settle_args["account_index"] = 0
+        settle_args = {**settle_args, "account_index": 0}
     else:
         manager.default_user = User(sub_account=0)
     with pytest.raises(ValueError, match="settlement account must be a trading account"):

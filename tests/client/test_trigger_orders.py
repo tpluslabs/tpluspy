@@ -1,3 +1,4 @@
+from decimal import Decimal
 from typing import Any
 
 import pytest
@@ -6,7 +7,11 @@ from tplus.client.orderbook import OrderBookClient
 from tplus.model.asset_identifier import AssetIdentifier
 from tplus.model.market import Market
 from tplus.model.order_trigger import OrderTrigger, TriggerAbove, TriggerBelow
+from tplus.utils.limit_order import create_limit_order_ob_request_payload
+from tplus.utils.replace_order import create_replace_order_ob_request_payload
 from tplus.utils.user import User
+
+FROZEN_TIME_NS = 1_760_000_000_000_000_000
 
 
 class _CapturingClient(OrderBookClient):
@@ -26,23 +31,31 @@ class _CapturingClient(OrderBookClient):
         return {"order_id": "stub", "status": "Received"}
 
 
-def _trigger_above(price: int = 100_00) -> OrderTrigger:
+@pytest.fixture
+def frozen_time_ns(mocker) -> int:
+    mocker.patch("time.time_ns", return_value=FROZEN_TIME_NS)
+    return FROZEN_TIME_NS
+
+
+def _trigger_above(price: Decimal = Decimal("95000")) -> OrderTrigger:
     return OrderTrigger(parent_order_id=None, trigger=TriggerAbove(price=price))
 
 
-def _trigger_below(price: int = 90_00, parent_id: str | None = "parent-123") -> OrderTrigger:
+def _trigger_below(
+    price: Decimal = Decimal("90.00"), parent_id: str | None = "parent-123"
+) -> OrderTrigger:
     return OrderTrigger(parent_order_id=parent_id, trigger=TriggerBelow(price=price))
 
 
 @pytest.mark.anyio
-async def test_create_limit_order_threads_trigger():
+async def test_create_limit_order_threads_trigger(asset_id):
     client = _CapturingClient(user=User())
 
     await client.create_limit_order(
-        quantity=10,
-        price=100_00,
+        quantity=Decimal("0.010"),
+        price=Decimal("100.00"),
         side="Buy",
-        asset_id=AssetIdentifier("200"),
+        asset_id=asset_id,
         order_id="caller-limit-id",
         trigger=_trigger_above(),
     )
@@ -52,19 +65,19 @@ async def test_create_limit_order_threads_trigger():
     assert "client_order_id" not in order
     assert order["trigger"] == {
         "parent_order_id": None,
-        "condition": {"PriceAbove": {"price": 100_00}},
+        "condition": {"PriceAbove": {"price": 9_500_000}},
     }
 
 
 @pytest.mark.anyio
-async def test_create_limit_order_threads_reduce_only():
+async def test_create_limit_order_threads_reduce_only(asset_id):
     client = _CapturingClient(user=User())
 
     await client.create_limit_order(
-        quantity=10,
-        price=100_00,
+        quantity=Decimal("0.010"),
+        price=Decimal("100.00"),
         side="Sell",
-        asset_id=AssetIdentifier("200"),
+        asset_id=asset_id,
         reduce_only=True,
     )
 
@@ -72,27 +85,30 @@ async def test_create_limit_order_threads_reduce_only():
 
 
 @pytest.mark.anyio
-async def test_create_limit_order_without_trigger_serialises_null():
+async def test_create_limit_order_without_trigger_serialises_null(asset_id):
     client = _CapturingClient(user=User())
 
     await client.create_limit_order(
-        quantity=10,
-        price=100_00,
+        quantity=Decimal("0.010"),
+        price=Decimal("100.00"),
         side="Buy",
-        asset_id=AssetIdentifier("200"),
+        asset_id=asset_id,
     )
 
-    assert client._require_captured()["order"]["trigger"] is None
+    order = client._require_captured()["order"]
+    assert order["trigger"] is None
+    assert order["details"]["Limit"]["limit_price"] == 100_00
+    assert order["details"]["Limit"]["quantity"] == 10
 
 
 @pytest.mark.anyio
-async def test_create_market_order_threads_trigger():
+async def test_create_market_order_threads_trigger(asset_id):
     client = _CapturingClient(user=User())
 
     await client.create_market_order(
         side="Sell",
-        base_quantity=5,
-        asset_id=AssetIdentifier("200"),
+        base_quantity=Decimal("0.005"),
+        asset_id=asset_id,
         order_id="caller-market-id",
         trigger=_trigger_below(),
     )
@@ -107,49 +123,51 @@ async def test_create_market_order_threads_trigger():
 
 
 @pytest.mark.anyio
-async def test_create_market_order_without_trigger_serialises_null():
+async def test_create_market_order_without_trigger_serialises_null(asset_id):
     client = _CapturingClient(user=User())
 
     await client.create_market_order(
         side="Sell",
-        base_quantity=5,
-        asset_id=AssetIdentifier("200"),
+        base_quantity=Decimal("0.005"),
+        asset_id=asset_id,
     )
 
-    assert client._require_captured()["order"]["trigger"] is None
+    order = client._require_captured()["order"]
+    assert order["trigger"] is None
+    assert order["details"]["Market"]["quantity"]["BaseAsset"]["quantity"] == 5
 
 
 @pytest.mark.anyio
-async def test_create_orders_reject_oversized_order_ids():
+async def test_create_orders_reject_oversized_order_ids(asset_id):
     client = _CapturingClient(user=User())
 
     with pytest.raises(ValueError, match="maximum length of 24 bytes"):
         await client.create_limit_order(
-            quantity=10,
-            price=100_00,
+            quantity=Decimal("0.010"),
+            price=Decimal("100.00"),
             side="Buy",
-            asset_id=AssetIdentifier("200"),
+            asset_id=asset_id,
             order_id="a" * 25,
         )
 
     with pytest.raises(ValueError, match="maximum length of 24 bytes"):
         await client.create_market_order(
             side="Sell",
-            base_quantity=5,
-            asset_id=AssetIdentifier("200"),
+            base_quantity=Decimal("0.005"),
+            asset_id=asset_id,
             order_id="é" * 13,
         )
 
 
 @pytest.mark.anyio
-async def test_create_market_order_threads_max_sellable_amount():
+async def test_create_market_order_threads_max_sellable_amount(asset_id):
     client = _CapturingClient(user=User())
 
     await client.create_market_order(
         side="Buy",
-        base_quantity=5,
-        asset_id=AssetIdentifier("200"),
-        max_sellable_amount=1_000_000,
+        base_quantity=Decimal("0.005"),
+        asset_id=asset_id,
+        max_sellable_amount=Decimal("10000.00"),
     )
 
     base_asset = client._require_captured()["order"]["details"]["Market"]["quantity"]["BaseAsset"]
@@ -157,14 +175,14 @@ async def test_create_market_order_threads_max_sellable_amount():
 
 
 @pytest.mark.anyio
-async def test_create_market_order_threads_max_sellable_quantity():
+async def test_create_market_order_threads_max_sellable_quantity(asset_id):
     client = _CapturingClient(user=User())
 
     await client.create_market_order(
         side="Sell",
-        quote_quantity=10_000,
-        asset_id=AssetIdentifier("200"),
-        max_sellable_quantity=50,
+        quote_quantity=Decimal("100.00"),
+        asset_id=asset_id,
+        max_sellable_quantity=Decimal("0.050"),
     )
 
     quote_asset = client._require_captured()["order"]["details"]["Market"]["quantity"]["QuoteAsset"]
@@ -172,39 +190,39 @@ async def test_create_market_order_threads_max_sellable_quantity():
 
 
 @pytest.mark.anyio
-async def test_create_market_order_rejects_mismatched_max_sellable():
+async def test_create_market_order_rejects_mismatched_max_sellable(asset_id):
     client = _CapturingClient(user=User())
 
     with pytest.raises(ValueError, match="max_sellable_quantity requires quote_quantity"):
         await client.create_market_order(
             side="Buy",
-            base_quantity=5,
-            asset_id=AssetIdentifier("200"),
-            max_sellable_quantity=50,
+            base_quantity=Decimal("0.005"),
+            asset_id=asset_id,
+            max_sellable_quantity=Decimal("0.050"),
         )
 
     with pytest.raises(ValueError, match="max_sellable_amount requires base_quantity"):
         await client.create_market_order(
             side="Sell",
-            quote_quantity=10_000,
-            asset_id=AssetIdentifier("200"),
-            max_sellable_amount=1_000,
+            quote_quantity=Decimal("100.00"),
+            asset_id=asset_id,
+            max_sellable_amount=Decimal("10.00"),
         )
 
 
 @pytest.mark.anyio
-async def test_prepare_limit_order_request_threads_trigger():
+async def test_prepare_limit_order_request_threads_trigger(asset_id):
     client = _CapturingClient(user=User())
 
     _, signed = await client.prepare_limit_order_request(
-        AssetIdentifier("200"),
-        100_00,
-        10,
+        asset_id,
+        Decimal("100.00"),
+        Decimal("0.010"),
         "Buy",
         None,
         None,
         None,
-        _trigger_above(price=123_45),
+        _trigger_above(price=Decimal("123.45")),
     )
 
     assert signed.model_dump()["order"]["trigger"] == {
@@ -214,13 +232,13 @@ async def test_prepare_limit_order_request_threads_trigger():
 
 
 @pytest.mark.anyio
-async def test_prepare_limit_order_request_threads_reduce_only():
+async def test_prepare_limit_order_request_threads_reduce_only(asset_id):
     client = _CapturingClient(user=User())
 
     _, signed = await client.prepare_limit_order_request(
-        AssetIdentifier("200"),
-        100_00,
-        10,
+        asset_id,
+        Decimal("100.00"),
+        Decimal("0.010"),
         "Sell",
         None,
         None,
@@ -231,13 +249,13 @@ async def test_prepare_limit_order_request_threads_reduce_only():
 
 
 @pytest.mark.anyio
-async def test_prepare_limit_order_request_uses_caller_order_id():
+async def test_prepare_limit_order_request_uses_caller_order_id(asset_id):
     client = _CapturingClient(user=User())
 
     order_id, signed = await client.prepare_limit_order_request(
-        AssetIdentifier("200"),
-        100_00,
-        10,
+        asset_id,
+        Decimal("100.00"),
+        Decimal("0.010"),
         "Buy",
         None,
         None,
@@ -248,3 +266,76 @@ async def test_prepare_limit_order_request_uses_caller_order_id():
     assert signed.order.order_id == "caller-limit-id"
     assert not hasattr(signed.order, "client_order_id")
     assert "client_order_id" not in signed.order.signable_part()
+
+
+def test_create_limit_order_ob_request_payload_refuses_whole_unit_trigger(asset_id):
+    with pytest.raises(ValueError, match="trigger_price 95000 is not in book units"):
+        create_limit_order_ob_request_payload(
+            quantity=1_500,
+            price=10_540_025,
+            side="Buy",
+            signer=User(),
+            book_quantity_decimals=4,
+            book_price_decimals=2,
+            asset_identifier=asset_id,
+            order_id="whole-unit-trigger",
+            trigger=_trigger_above(),
+        )
+
+
+@pytest.mark.anyio
+async def test_prepare_limit_order_request_signs_like_book_units(asset_id, frozen_time_ns):
+    user = User()
+    client = _CapturingClient(user=user)
+
+    _, limit = await client.prepare_limit_order_request(
+        asset_id,
+        Decimal("95000"),
+        Decimal("0.010"),
+        "Buy",
+        target=None,
+        time_in_force=None,
+        order_id="same-order",
+        trigger=_trigger_above(price=Decimal("96000")),
+    )
+    book_limit = create_limit_order_ob_request_payload(
+        quantity=10,
+        price=9_500_000,
+        side="Buy",
+        signer=user,
+        book_quantity_decimals=3,
+        book_price_decimals=2,
+        asset_identifier=asset_id,
+        order_id="same-order",
+        trigger=OrderTrigger(parent_order_id=None, trigger=TriggerAbove(price=9_600_000)),
+    )
+
+    assert limit.order.signable_part() == book_limit.order.signable_part()
+    assert limit.signature == book_limit.signature
+
+
+@pytest.mark.anyio
+async def test_prepare_replace_order_request_signs_like_book_units(asset_id, frozen_time_ns):
+    user = User()
+    client = _CapturingClient(user=user)
+
+    replace = await client.prepare_replace_order_request(
+        "same-order",
+        asset_id,
+        Decimal("0.010"),
+        Decimal("95000"),
+        new_trigger=TriggerBelow(price=Decimal("94000")),
+    )
+    book_replace = create_replace_order_ob_request_payload(
+        original_order_id="same-order",
+        asset_identifier=asset_id,
+        signer=user,
+        new_price=9_500_000,
+        new_quantity=10,
+        book_price_decimals=2,
+        book_quantity_decimals=3,
+        new_trigger=TriggerBelow(price=9_400_000),
+    )
+
+    assert replace.request.model_dump_json() == book_replace.request.model_dump_json()
+    assert replace.signature == book_replace.signature

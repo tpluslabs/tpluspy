@@ -55,6 +55,21 @@ class TestFromErrorBody:
         assert isinstance(exc, OrderRejected)
         assert exc.code == code
 
+    @pytest.mark.parametrize(
+        "code",
+        (
+            "MARKET_WARMING_UP",
+            "MARKET_DEGRADED",
+            "MARKET_CIRCUIT_BREAKER",
+        ),
+    )
+    def test_price_state_codes_are_retryable_order_rejections(self, code):
+        body = {"code": code, "message": "not now", "retryable": True}
+        exc = from_error_body(body, 503)
+        assert isinstance(exc, OrderRejected)
+        assert exc.code == code
+        assert exc.retryable is True
+
     def test_unauthorized(self):
         exc = from_error_body({"code": "UNAUTHORIZED", "message": "no"}, 401)
         assert isinstance(exc, AuthError)

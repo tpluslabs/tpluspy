@@ -1,3 +1,4 @@
+from decimal import Decimal
 from enum import Enum
 from typing import Any, overload
 
@@ -5,6 +6,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from tplus.model.asset_identifier import AssetIdentifier
 from tplus.model.pagination import PageMeta
+from tplus.utils.decimals import to_book_units
 
 
 class MarketTypeFilter(str, Enum):
@@ -27,6 +29,16 @@ class Market(BaseModel):
     asset_id: AssetIdentifier
     book_price_decimals: int
     book_quantity_decimals: int
+
+    def to_book_price(
+        self, value: Decimal, field: str = "price", raw_method: str = "send_order"
+    ) -> int:
+        return to_book_units(value, self.book_price_decimals, field, raw_method)
+
+    def to_book_quantity(
+        self, value: Decimal, field: str = "quantity", raw_method: str = "send_order"
+    ) -> int:
+        return to_book_units(value, self.book_quantity_decimals, field, raw_method)
 
 
 class ChainAsset(BaseModel):
@@ -54,13 +66,29 @@ class FeeTierConfig(BaseModel):
     maker_rebate_rate_of_taker_fee: int | None = None
 
 
+class FundingFeeTier(BaseModel):
+    """One funding fee tier: the discount from `min_oi_usd` of 14-day average open interest.
+
+    `min_oi_usd` is USD at 18 decimals; `discount` is 1_000_000-scaled (`50_000` is 5%).
+    """
+
+    min_oi_usd: int
+    discount: int
+
+
 class MarketFeeSchedule(BaseModel):
-    """Fee ladder for a market, from the active orderbook config."""
+    """Fees of a market: the trading fee tiers of the active orderbook config and the
+    funding fee tiers of the clearing engine.
+
+    `funding_fee_tiers` is the same in every market, in threshold order. It is None until
+    the OMS has received the schedule, and empty when no funding discount is set.
+    """
 
     model_config = ConfigDict(populate_by_name=True)
 
     global_: list[FeeTierConfig] = Field(alias="global")
     per_asset: list[FeeTierConfig]
+    funding_fee_tiers: list[FundingFeeTier] | None = None
 
 
 class MarketResponse(BaseModel):

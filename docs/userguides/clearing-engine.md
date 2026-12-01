@@ -46,7 +46,8 @@ oms = OrderBookClient(default_user=user, base_url="http://127.0.0.1:8000")
 request = WithdrawalRequest(...)               # build/sign as appropriate
 await withdrawals.init_withdrawal(request)
 
-# Read status after initialization, on signature hints and after acknowledged reconnects.
+# Read status after initialization, after each hint or reconnection, and every poll
+# interval until a row holds the vault's withdrawal quorum of matching approvals.
 rows = await withdrawals.get_withdrawal_status(user.public_key)
 ```
 

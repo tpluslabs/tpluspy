@@ -1,4 +1,10 @@
+from decimal import Decimal
+
 from tplus.constants import CLEARING_ENGINE_DECIMALS
+from tplus.exceptions import OrderScaleError
+from tplus.model.types import U64_MAX
+
+U64_MAX_DIGITS = len(f"{U64_MAX}")
 
 
 def to_inventory_decimals(amount: int, decimals: int, rounding: str) -> int:
@@ -43,3 +49,52 @@ def convert_decimals(amount: int, from_decimals: int, to_decimals: int, rounding
     else:
         # Equal, no change
         return amount
+
+
+def to_book_units(value: object, decimals: int, field: str, raw_method: str = "send_order") -> int:
+    """A ``Decimal`` in whole units times ``10**decimals``."""
+    if not isinstance(value, Decimal):
+        raise OrderScaleError(
+            field,
+            value,
+            f"{field} must be a Decimal in whole units; "
+            f"to send book units, build the request and pass it to {raw_method}",
+        )
+
+    scaled = _scale_exactly(value, decimals)
+    if scaled is None:
+        raise OrderScaleError(
+            field, value, f"{field} {value} is not a whole number at {decimals} book decimals"
+        )
+
+    if not 0 <= scaled <= U64_MAX:
+        raise OrderScaleError(
+            field, value, f"{field} {value} does not fit u64 at {decimals} book decimals"
+        )
+
+    return scaled
+
+
+def _scale_exactly(value: Decimal, decimals: int) -> int | None:
+    """``value * 10**decimals`` in integer arithmetic, or ``None`` when it is not a whole number."""
+    sign, digits, exponent = value.as_tuple()
+    if not isinstance(exponent, int):
+        return None
+
+    mantissa = int("".join(f"{digit}" for digit in digits))
+    if sign:
+        mantissa = -mantissa
+
+    shift = exponent + decimals
+    if mantissa == 0 or shift == 0:
+        return mantissa
+
+    if shift > 0:
+        # Capped: any nonzero mantissa past this shift is already out of u64 range.
+        return mantissa * 10 ** min(shift, U64_MAX_DIGITS)
+
+    if -shift > len(digits):
+        return None
+
+    whole, remainder = divmod(mantissa, 10**-shift)
+    return whole if remainder == 0 else None

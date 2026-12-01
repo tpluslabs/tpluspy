@@ -18,7 +18,6 @@ from tplus.evm.contracts import (
 )
 from tplus.evm.exceptions import ContractNotExists
 from tplus.evm.governance import OperatorKey
-from tplus.model.asset_identifier import ChainAddress
 from tplus.utils.domain import vault_domain_separator
 
 _HAS_APE = importlib.util.find_spec("ape") is not None
@@ -29,10 +28,9 @@ ape_only = pytest.mark.skipif(not _HAS_APE, reason="requires Ape (tpluspy[evm-ap
 
 
 class TestTplusContract:
-    def test_address_from_init(self):
-        address = "0x62622E77D1349Face943C6e7D5c01C61465FE1dc"
-        contract = TPlusContract("foo", address=address)
-        assert contract.address == address
+    def test_address_from_init(self, example_token):
+        contract = TPlusContract("foo", address=example_token)
+        assert contract.address == example_token
 
     def test_address_from_lookup(self):
         contract = Registry(chain_id=42161)
@@ -48,12 +46,9 @@ class TestTplusContract:
 
 
 class TestDepositVault:
-    def test_from_chain_address(self):
-        address = ChainAddress.from_str(
-            "62622E77D1349Face943C6e7D5c01C61465FE1dc@000000000000aa36a7"
-        )
-        vault = DepositVault.from_chain_address(address)
-        assert vault.address == address.evm_address
+    def test_from_chain_address(self, example_token_sepolia_asset):
+        vault = DepositVault.from_chain_address(example_token_sepolia_asset)
+        assert vault.address == example_token_sepolia_asset.evm_address
 
 
 def test_build_credential_manager_initialization_has_a_bounds_pair_per_op_type():
@@ -156,10 +151,9 @@ def test_active_backend_is_ape(evm_backend):
 
 
 @ape_only
-def test_convert_to_address():
+def test_convert_to_address(example_token):
     from ape import convert
     from ape.types.address import AddressType
 
-    address = "0x62622E77D1349Face943C6e7D5c01C61465FE1dc"
-    contract = TPlusContract("foo", address=address)
-    assert convert(contract, AddressType) == address
+    contract = TPlusContract("foo", address=example_token)
+    assert convert(contract, AddressType) == example_token

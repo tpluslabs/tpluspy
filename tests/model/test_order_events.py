@@ -9,6 +9,7 @@ field sets below mirror ``orderbook_messages::events::*`` and
 """
 
 import pytest
+from pydantic import ValidationError
 
 from tplus.model.asset_identifier import AssetIdentifier
 from tplus.model.order import (
@@ -25,10 +26,12 @@ from tplus.model.order import (
     OrderUpdatedEvent,
     parse_order_event,
 )
+from tplus.model.order_trigger import TriggerAbove, TriggerBelow
 
 USER = "0xeb886a56f9f0efa64432678cebf1270e9314a758e6eb697a606202a451e3e82e"
 OPERATOR = "37ec9d1ac1b0a9f0d1d9bbbd3b0ce7c6d5e3f7a3f6b1c2d3e4f5a6b7c8d9e0f1"
 ORDER_ID = "emccyT7Dl3zKq0Yf4GcYyg=="
+PARENT_ORDER_ID = "Yt9ysVdGTsym5mgC83bBeg=="
 
 
 def _order_wire() -> dict:
@@ -264,6 +267,93 @@ def test_every_lifecycle_event_keeps_the_tplus_order_id(variant, payload, model)
     legacy = parse_order_event({variant: payload})
     assert isinstance(legacy, model)
     assert legacy.tplus_order_id is None
+
+
+PARENT_TPLUS_ORDER_ID = "0xb2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2"
+
+
+def _child_order_wire(condition: dict) -> dict:
+    """A child order's frame: the order carries its trigger, as every child order does."""
+    wire = _order_wire()
+    wire["user_order"]["trigger"] = {"parent_order_id": PARENT_ORDER_ID, "condition": condition}
+    return wire
+
+
+@pytest.mark.parametrize(
+    ("condition", "model"),
+    [
+        ({"PriceAbove": {"price": 10_500_000_000}}, TriggerAbove),
+        ({"PriceBelow": {"price": 9_500_000_000}}, TriggerBelow),
+    ],
+)
+def test_created_of_an_order_with_a_trigger_parses(condition, model):
+    """The OMS writes a trigger as ``{"parent_order_id", "condition": {"PriceAbove" | "PriceBelow":
+    ...}}``; the order parses with the right condition and writes the same trigger back."""
+    event = parse_order_event({"Created": _child_order_wire(condition)})
+    assert isinstance(event, OrderCreatedEvent)
+    trigger = event.user_order.trigger
+    assert trigger is not None
+    assert trigger.parent_order_id == PARENT_ORDER_ID
+    assert type(trigger.trigger) is model
+    (price,) = (fields["price"] for fields in condition.values())
+    assert trigger.trigger.price == price
+    assert event.user_order.model_dump()["trigger"] == {
+        "parent_order_id": PARENT_ORDER_ID,
+        "condition": condition,
+    }
+
+
+@pytest.mark.parametrize(
+    "trigger",
+    [
+        {"parent_order_id": PARENT_ORDER_ID, "condition": {"PriceSideways": {"price": 1}}},
+        {"parent_order_id": PARENT_ORDER_ID, "condition": {"PriceAbove": {}}},
+        {"parent_order_id": PARENT_ORDER_ID},
+    ],
+)
+def test_created_with_a_malformed_trigger_is_refused(trigger):
+    """An unknown condition, a condition without its price and a trigger without a condition
+    do not parse as a trigger."""
+    wire = _order_wire()
+    wire["user_order"]["trigger"] = trigger
+    with pytest.raises(ValidationError):
+        parse_order_event({"Created": wire})
+
+
+def test_created_names_the_parent_order_by_order_id():
+    """A child order's ``Created`` event names its parent order by order id next to its own; an
+    order without a parent, and a frame from an OMS that predates the field, parse with
+    ``None``."""
+    child = parse_order_event(
+        {
+            "Created": {
+                **_child_order_wire({"PriceAbove": {"price": 10_500_000_000}}),
+                "tplus_order_id": TPLUS_ORDER_ID,
+                "parent_tplus_order_id": PARENT_TPLUS_ORDER_ID,
+            }
+        }
+    )
+    assert isinstance(child, OrderCreatedEvent)
+    assert child.tplus_order_id == TPLUS_ORDER_ID
+    assert child.parent_tplus_order_id == PARENT_TPLUS_ORDER_ID
+
+    no_parent = parse_order_event(
+        {
+            "Created": {
+                **_order_wire(),
+                "tplus_order_id": PARENT_TPLUS_ORDER_ID,
+                "parent_tplus_order_id": None,
+            }
+        }
+    )
+    assert isinstance(no_parent, OrderCreatedEvent)
+    assert no_parent.tplus_order_id == PARENT_TPLUS_ORDER_ID
+    assert no_parent.parent_tplus_order_id is None
+
+    legacy = parse_order_event({"Created": _order_wire()})
+    assert isinstance(legacy, OrderCreatedEvent)
+    assert legacy.tplus_order_id is None
+    assert legacy.parent_tplus_order_id is None
 
 
 def test_a_failure_names_its_market_and_reason():

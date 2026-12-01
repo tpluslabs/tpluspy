@@ -15,13 +15,13 @@ from tplus.client.oms.assetregistry import AssetRegistryClient
 from tplus.client.withdrawal import WithdrawalClient
 from tplus.evm.contracts import DepositVault
 from tplus.evm.managers.evm import ChainSigningManager
-from tplus.exceptions import OmsError
+from tplus.exceptions import InvalidPollInterval, OmsError
 from tplus.logger import get_logger
 from tplus.model.approval import WithdrawalApproval
 from tplus.model.asset_identifier import Address32, AssetAddress, AssetIdentifier
 from tplus.model.types import ChainID
 from tplus.model.user_event import WithdrawalSignatureAvailable, parse_user_event
-from tplus.model.withdrawal import WithdrawalRequest
+from tplus.model.withdrawal import QueuedWithdrawal, WithdrawalApproved, WithdrawalRequest
 from tplus.utils.address import to_evm_address
 from tplus.utils.amount import Amount
 from tplus.utils.user import to_user
@@ -160,8 +160,9 @@ class WithdrawalManager(ChainSigningManager):
         """
         Submit a withdrawal to the clearing engine.
 
-        If ``then_execute`` is True, subscribe to signature hints and
-        read status before submitting the on-chain ``withdraw`` transaction.
+        If ``then_execute`` is True, read status on each signature hint and every
+        ``poll_interval`` until a row holds the vault's withdrawal quorum of approvals,
+        then submit the on-chain ``withdraw`` transaction.
 
         Args:
             asset: The asset to withdraw.
@@ -178,6 +179,9 @@ class WithdrawalManager(ChainSigningManager):
                 f"Asset '{asset}' is on chain {asset.chain_id}; "
                 f"this manager withdraws on chain {self.chain_id}."
             )
+
+        if poll_interval <= 0:
+            raise InvalidPollInterval(poll_interval)
 
         if target is None:
             # Defaults to root account.
@@ -216,6 +220,8 @@ class WithdrawalManager(ChainSigningManager):
             await self.withdrawals.init_withdrawal(request)
             return info
 
+        quorum = self.vault.get_withdrawal_quorum()
+
         # Wait for the server to acknowledge the subscription before submitting init.
         ready = asyncio.get_running_loop().create_future()
         changed = asyncio.Event()
@@ -227,9 +233,8 @@ class WithdrawalManager(ChainSigningManager):
             await asyncio.wait_for(ready, poll_timeout)
             submitted = True
             await self.withdrawals.init_withdrawal(request)
-            changed.set()  # Initial status also covers an approval already present at subscription.
             approvals = await asyncio.wait_for(
-                self._wait_for_approvals(user.public_key, nonce, changed, poll_interval),
+                self._wait_for_approvals(user.public_key, nonce, quorum, changed, poll_interval),
                 poll_timeout,
             )
             await self.execute_withdrawal(info, approvals, user=user)
@@ -243,10 +248,15 @@ class WithdrawalManager(ChainSigningManager):
                 "check withdrawal status before retrying."
             ) from err
         finally:
-            watcher.cancel()
-            with suppress(asyncio.CancelledError):
-                await watcher
+            await self._stop_signature_hint_watcher(watcher)
+
         return info
+
+    async def _stop_signature_hint_watcher(self, watcher: asyncio.Task) -> None:
+        watcher.cancel()
+        (outcome,) = await asyncio.gather(watcher, return_exceptions=True)
+        if isinstance(outcome, Exception):
+            self.logger.warning(f"Withdrawal event stream stopped: {outcome}")
 
     async def _watch_signature_hints(self, user, nonce, ready, changed, reconnect_delay):
         while True:
@@ -275,7 +285,7 @@ class WithdrawalManager(ChainSigningManager):
                         if (
                             isinstance(event, WithdrawalSignatureAvailable)
                             and event.user == user.public_key
-                            and event.chain_id == str(self.chain_id)
+                            and event.chain_id == self.chain_id
                             and event.withdrawal_nonce == nonce
                         ):
                             changed.set()
@@ -291,42 +301,51 @@ class WithdrawalManager(ChainSigningManager):
         self,
         user_pubkey: str,
         nonce: int,
+        quorum: int,
         changed: asyncio.Event,
-        reconnect_delay: float = 2.0,
+        poll_interval: float,
     ) -> list[WithdrawalApproval]:
         while True:
-            await changed.wait()
             changed.clear()
             try:
                 rows = await self.withdrawals.get_withdrawal_status(user_pubkey)
             except OmsError as err:
-                if err.code == "TIMEOUT_UNKNOWN_STATE":
-                    # Retry this failed read: the triggering hint need not be repeated.
-                    # The caller's overall timeout bounds retries; an empty successful
-                    # read still waits for the next hint or reconnect.
-                    await asyncio.sleep(reconnect_delay)
-                    changed.set()
-                    continue
-                raise
-            for row in rows:
-                if row.get("nonce") != nonce:
-                    continue
-                status = row.get("status", {})
-                if status.get("type") != "approved":
-                    continue
-                payloads = status.get("approvals", [])
-                if not payloads or any(a.get("chain_id") != str(self.chain_id) for a in payloads):
-                    continue
-                approvals = [WithdrawalApproval.model_validate(a) for a in payloads]
-                if approvals and all(a.inner.nonce == nonce for a in approvals):
-                    # The status route separates different signed payloads into different rows.
-                    first = approvals[0]
-                    if all(
-                        (a.amount, a.expiry, a.epoch_hash)
-                        == (first.amount, first.expiry, first.epoch_hash)
-                        for a in approvals
-                    ):
-                        return approvals
+                if not err.retryable:
+                    raise
+
+                rows = []
+
+            if approvals := self._find_complete_approval(rows, nonce, quorum):
+                return approvals
+
+            with suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(changed.wait(), poll_interval)
+
+    def _find_complete_approval(
+        self, rows: list[QueuedWithdrawal], nonce: int, quorum: int
+    ) -> list[WithdrawalApproval] | None:
+        for row in rows:
+            approvals = self._read_row_approvals(row, nonce)
+            if approvals is not None and _is_complete_approval(approvals, quorum):
+                return approvals
+
+        return None
+
+    def _read_row_approvals(
+        self, row: QueuedWithdrawal, nonce: int
+    ) -> list[WithdrawalApproval] | None:
+        """The approvals of an approved status row for `nonce` on this manager's chain."""
+        if row.nonce != nonce or not isinstance(row.status, WithdrawalApproved):
+            return None
+
+        approvals = row.status.approvals
+        if any(
+            approval.chain_id != self.chain_id or approval.inner.nonce != nonce
+            for approval in approvals
+        ):
+            return None
+
+        return approvals
 
     async def execute_withdrawal(
         self,
@@ -382,3 +401,11 @@ class WithdrawalManager(ChainSigningManager):
             signatures,
             **kwargs,
         )
+
+
+def _is_complete_approval(approvals: list[WithdrawalApproval], quorum: int) -> bool:
+    """At least `quorum` approvals, all signing one amount, expiry and epoch hash."""
+    signed_payloads = {
+        (approval.amount, approval.expiry, approval.epoch_hash) for approval in approvals
+    }
+    return len(approvals) >= quorum and len(signed_payloads) == 1

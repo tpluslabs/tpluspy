@@ -1,165 +1,108 @@
-from typing import Any
-
 import pytest
 
-from tplus.client.orderbook import OrderBookClient
 from tplus.client.withdrawal import WithdrawalClient
 from tplus.exceptions import OmsError, ServerError
-from tplus.model.withdrawal import CancelTransferRequest, WithdrawalRequest
-from tplus.utils.user import User
+from tplus.model.withdrawal import CancelTransferRequest, QueuedWithdrawal, WithdrawalRequest
 
 
-@pytest.mark.anyio
-async def test_init_withdrawal_uses_oms_client(monkeypatch: pytest.MonkeyPatch):
-    user = User()
-    client = WithdrawalClient(default_user=user, base_url="http://127.0.0.1:8000")
-    request = WithdrawalRequest.create_signed(
+@pytest.fixture
+def mock_withdrawal_client(build_client):
+    return build_client(client_type=WithdrawalClient)
+
+
+@pytest.fixture(scope="session")
+def withdrawal_request(user, example_token_sepolia_asset) -> WithdrawalRequest:
+    return WithdrawalRequest.create_signed(
         signer=user,
-        asset="0x62622E77D1349Face943C6e7D5c01C61465FE1dc@000000000000aa36a7",
+        asset=example_token_sepolia_asset,
         amount=100,
         nonce=7,
     )
-    called = {}
-
-    async def fake_post(endpoint: str, json_data: dict[str, Any] | None = None) -> dict[str, Any]:
-        assert json_data is not None
-        called["endpoint"] = endpoint
-        called["nonce"] = json_data["inner"]["nonce"]
-        return {"success": True}
-
-    monkeypatch.setattr(client, "_post", fake_post)
-    await client.init_withdrawal(request)
-
-    assert called["endpoint"] == "withdrawal/init"
-    assert called["nonce"] == 7
 
 
 @pytest.mark.anyio
-async def test_init_withdrawal_ignores_timeout_unknown_state(monkeypatch: pytest.MonkeyPatch):
-    user = User()
-    client = WithdrawalClient(default_user=user, base_url="http://127.0.0.1:8000")
-    request = WithdrawalRequest.create_signed(
-        signer=user,
-        asset="0x62622E77D1349Face943C6e7D5c01C61465FE1dc@000000000000aa36a7",
-        amount=100,
-        nonce=2,
-    )
+async def test_init_withdrawal_uses_oms_client(mock_withdrawal_client, withdrawal_request):
+    client, mock_request = mock_withdrawal_client
+    mock_request.return_value = {"success": True}
+    await client.init_withdrawal(withdrawal_request)
 
-    async def fake_post(endpoint: str, json_data: dict[str, Any] | None = None) -> dict[str, Any]:
-        _ = endpoint, json_data
-        raise ServerError(
-            code="TIMEOUT_UNKNOWN_STATE",
-            message="Timed out",
-            status_code=504,
-        )
-
-    monkeypatch.setattr(client, "_post", fake_post)
-    await client.init_withdrawal(request)
+    assert mock_request.await_args.args == ("POST", "withdrawal/init")
+    assert mock_request.await_args.kwargs["json_data"]["inner"]["nonce"] == 7
 
 
 @pytest.mark.anyio
-async def test_init_withdrawal_propagates_other_oms_errors(monkeypatch: pytest.MonkeyPatch):
-    user = User()
-    client = WithdrawalClient(default_user=user, base_url="http://127.0.0.1:8000")
-    request = WithdrawalRequest.create_signed(
-        signer=user,
-        asset="0x62622E77D1349Face943C6e7D5c01C61465FE1dc@000000000000aa36a7",
-        amount=100,
-        nonce=2,
+async def test_init_withdrawal_ignores_timeout_unknown_state(
+    mock_withdrawal_client, withdrawal_request
+):
+    client, mock_request = mock_withdrawal_client
+    mock_request.side_effect = ServerError(
+        code="TIMEOUT_UNKNOWN_STATE", message="Timed out", status_code=504
     )
+    await client.init_withdrawal(withdrawal_request)
 
-    async def fake_post(endpoint: str, json_data: dict[str, Any] | None = None) -> dict[str, Any]:
-        _ = endpoint, json_data
-        raise OmsError(code="CE_COMMUNICATION_ERROR", message="down", status_code=502)
 
-    monkeypatch.setattr(client, "_post", fake_post)
+@pytest.mark.anyio
+async def test_init_withdrawal_propagates_other_oms_errors(
+    mock_withdrawal_client, withdrawal_request
+):
+    client, mock_request = mock_withdrawal_client
+    mock_request.side_effect = OmsError(
+        code="CE_COMMUNICATION_ERROR", message="down", status_code=502
+    )
     with pytest.raises(OmsError, match="CE_COMMUNICATION_ERROR"):
-        await client.init_withdrawal(request)
+        await client.init_withdrawal(withdrawal_request)
 
 
 @pytest.mark.anyio
-async def test_init_withdrawal_surfaces_oms_failure(monkeypatch: pytest.MonkeyPatch):
-    user = User()
-    client = WithdrawalClient(default_user=user, base_url="http://127.0.0.1:8000")
-    request = WithdrawalRequest.create_signed(
-        signer=user,
-        asset="0x62622E77D1349Face943C6e7D5c01C61465FE1dc@000000000000aa36a7",
-        amount=100,
-        nonce=3,
-    )
-
-    async def fake_post(endpoint: str, json_data: dict[str, Any] | None = None) -> dict[str, Any]:
-        _ = endpoint, json_data
-        return {"success": False, "details": "nonce mismatch"}
-
-    monkeypatch.setattr(client, "_post", fake_post)
-
+async def test_init_withdrawal_surfaces_oms_failure(mock_withdrawal_client, withdrawal_request):
+    client, mock_request = mock_withdrawal_client
+    mock_request.return_value = {"success": False, "details": "nonce mismatch"}
     with pytest.raises(RuntimeError, match="nonce mismatch"):
-        await client.init_withdrawal(request)
+        await client.init_withdrawal(withdrawal_request)
 
 
 @pytest.mark.anyio
-async def test_get_withdrawal_status_uses_oms_client(monkeypatch: pytest.MonkeyPatch):
-    user = User()
-    client = WithdrawalClient(default_user=user, base_url="http://127.0.0.1:8000")
+async def test_get_withdrawal_status_uses_oms_client(
+    mock_withdrawal_client, user, example_token_sepolia_asset
+):
+    client, mock_request = mock_withdrawal_client
     payload = {
         "user": user.public_key,
-        "asset": "0x62622E77D1349Face943C6e7D5c01C61465FE1dc@000000000000aa36a7",
-        "amount": "fa",
+        "asset": f"{example_token_sepolia_asset}",
+        "amount": "250",
         "nonce": 9,
         "target": "00" * 32,
-        "status": {"type": "approved", "approvals": [{"inner": {"nonce": 9, "signature": "ab"}}]},
+        "status": {"type": "awaiting_signature"},
     }
-
-    async def fake_get(endpoint: str, json_data=None, **_kwargs):
-        _ = json_data
-        assert endpoint == f"withdrawal/status/{user.public_key}"
-        return [payload]
-
-    monkeypatch.setattr(client, "_get", fake_get)
+    mock_request.return_value = [payload]
     queued = await client.get_withdrawal_status(user.public_key)
 
-    assert len(queued) == 1
-    assert queued[0]["nonce"] == 9
-    assert queued[0]["status"]["type"] == "approved"
+    assert mock_request.await_args.args == ("GET", f"withdrawal/status/{user.public_key}")
+    assert queued == [QueuedWithdrawal.model_validate(payload)]
 
 
 @pytest.mark.anyio
-async def test_cancel_transfer_uses_oms_client(monkeypatch: pytest.MonkeyPatch):
-    user = User()
-    client = OrderBookClient(default_user=user, base_url="http://127.0.0.1:8000")
-    called = {}
+async def test_cancel_transfer_uses_oms_client(mock_client, user, example_token_sepolia_asset):
+    client, mock_request = mock_client
     cancel_request = CancelTransferRequest.create_signed(
         signer=user,
         source=2,
-        token="0x62622E77D1349Face943C6e7D5c01C61465FE1dc@000000000000aa36a7",
+        token=example_token_sepolia_asset,
         nonce=4,
     )
-
-    async def fake_post(endpoint: str, json_data: dict[str, Any] | None = None) -> dict[str, Any]:
-        assert json_data is not None
-        called["endpoint"] = endpoint
-        called["nonce"] = json_data["inner"]["nonce"]
-        return {}
-
-    monkeypatch.setattr(client, "_post", fake_post)
     await client.cancel_transfer(cancel_request)
 
-    assert called["endpoint"] == "account/transfer/cancel"
-    assert called["nonce"] == 4
+    assert mock_request.await_args.args == ("POST", "account/transfer/cancel")
+    assert mock_request.await_args.kwargs["json_data"]["inner"]["nonce"] == 4
     assert cancel_request.inner.source == 2
     assert list(cancel_request.inner.model_dump()) == ["user", "source", "token", "nonce"]
 
 
 @pytest.mark.anyio
-async def test_get_queued_transfers_uses_oms_client(monkeypatch):
-    user = User()
-    client = OrderBookClient(default_user=user)
+async def test_get_queued_transfers_uses_oms_client(mock_client, user):
+    client, mock_request = mock_client
     rows = [{"source_index": 2, "nonce": 1, "filled_principal": "5"}]
+    mock_request.return_value = rows
 
-    async def get(endpoint, **kwargs):
-        assert endpoint == f"account/transfer/queue/{user.public_key}"
-        return rows
-
-    monkeypatch.setattr(client, "_get", get)
     assert await client.get_queued_transfers(user.public_key) == rows
+    assert mock_request.await_args.args == ("GET", f"account/transfer/queue/{user.public_key}")

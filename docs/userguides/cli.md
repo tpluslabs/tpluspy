@@ -94,13 +94,33 @@ tplus markets klines <asset_id> [--page N] [--limit N] [--end-timestamp-ns N]
 ## `tplus orders`
 
 ```shell
-tplus orders place --asset <asset_id> --side buy --type limit --quantity 10 --price 1000
-tplus orders place --asset <asset_id> --side sell --type market --quantity 5
+tplus orders place --asset <asset_id> --side buy --type limit --quantity 0.5 --price 1000.25
+tplus orders place --asset <asset_id> --side sell --type market --quantity 1.5
 tplus orders cancel <order_id> --asset <asset_id>
-tplus orders replace <order_id> --asset <asset_id> --price 1050 --quantity 6
+tplus orders replace <order_id> --asset <asset_id> --price 1050.5 --quantity 0.6
 tplus orders list [--asset <asset_id>] [--open-only]
 tplus orders transfer --source N --target N --asset <asset_id> --amount N
 tplus orders clear --account N --asset <asset_id>
+```
+
+Order prices and quantities are in whole units, like the library takes them.
+
+## `tplus batch`
+
+Runs an ordered batch from a JSON file: a list of steps tagged by `kind`, run one at a time from
+this machine. It is not atomic. An order step's terms go under `params`, in whole units like
+`tplus orders` takes them:
+`{"kind": "create_limit_order", "params": {"asset_id": "200", "side": "Sell", "quantity": "5", "price": "100"}}`.
+A trigger is `{"PriceAbove": {"price": "95000"}}`, or the shorter `{"above": "95000"}` or
+`{"direction": "below", "price": "95000"}`, also in whole units.
+The steps and outcomes are listed in the README's ordered batch section.
+
+```shell
+tplus batch validate batch.json                        # checks the file, sends nothing
+tplus batch run batch.json                             # runs it, exits 1 when the batch did not run to the end
+tplus batch run batch.json --action-timeout-secs 30 --batch-timeout-secs 300
+tplus batch run batch.json --allow-failures            # sets allow_failure on every step
+tplus batch run batch.json --no-allow-failures         # clears allow_failure on every step
 ```
 
 ## `tplus balance`

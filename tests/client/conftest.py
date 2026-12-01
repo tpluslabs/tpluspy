@@ -2,12 +2,24 @@ import asyncio
 import json
 from typing import Any
 
+import httpx
 import pytest
 
 from tplus.client import BlockchainClient
 from tplus.client.clearingengine import ClearingEngineClient
 from tplus.client.orderbook import OrderBookClient
-from tplus.utils.user import User
+from tplus.model.asset_identifier import AssetIdentifier
+from tplus.model.market import MarketResponse
+from tplus.types import UserLike
+from tplus.utils.user import User, to_user
+
+ORDER_BOOK_URL = "http://test"
+AUTH_TOKEN = "tok"
+AUTH_TOKEN_EXPIRY_NS = 9_999_999_999_999_999_999
+NONCE_PATH_PREFIX = "/nonce/"
+AUTH_PATH = "/auth"
+ADD_SIGNER_PATH = "/multisig/add-signer"
+CREATE_ORDER_PATH = "/orders/create"
 
 
 class ControlWS:
@@ -58,7 +70,7 @@ def control_ws() -> ControlWS:
     return ControlWS()
 
 
-@pytest.fixture
+@pytest.fixture(scope="session")
 def control_user() -> User:
     return User()
 
@@ -75,3 +87,127 @@ async def control_ws_client(mocker, control_ws, control_user, anyio_backend):
     mocker.patch.object(client, "_open_ws", new=mocker.AsyncMock(return_value=connection))
     yield client
     await client.close()
+
+
+@pytest.fixture(scope="session")
+def asset_id() -> AssetIdentifier:
+    return AssetIdentifier("200")
+
+
+class MockOms:
+    """An OMS HTTP API that answers the nonce and ``/auth`` handshake and records every request.
+
+    Set up responses with the ``with_*`` methods, which know each endpoint's path and chain.
+    """
+
+    def __init__(self):
+        self._routes: dict[str, Any] = {}
+        self._nonces: list[dict[str, Any]] = [{"value": "n"}]
+        self.requests: list[httpx.Request] = []
+
+    def with_nonces(self, *nonces: dict[str, Any]) -> "MockOms":
+        """The nth nonce request gets the nth nonce, and every later one gets the last."""
+        self._nonces = list(nonces)
+        return self
+
+    def with_multisig_config(self, user: UserLike, config: dict[str, Any]) -> "MockOms":
+        self._routes[_multisig_config_path(user)] = config
+        return self
+
+    def with_added_multisig_signer(self, response: dict[str, Any] | None = None) -> "MockOms":
+        self._routes[ADD_SIGNER_PATH] = response or {"added": True}
+        return self
+
+    def with_market(self, market: MarketResponse) -> "MockOms":
+        self._routes[f"/market/{market.asset_id}"] = market.model_dump(mode="json")
+        return self
+
+    def with_created_order(self, response: dict[str, Any] | None = None) -> "MockOms":
+        self._routes[CREATE_ORDER_PATH] = response or {"order_id": "stub", "status": "Received"}
+        return self
+
+    @property
+    def paths(self) -> list[str]:
+        return [request.url.path for request in self.requests]
+
+    @property
+    def orders(self) -> list[dict[str, Any]]:
+        return [json.loads(request.content) for request in self._requests_to(CREATE_ORDER_PATH)]
+
+    def nonce_requests(self, user: UserLike) -> list[httpx.Request]:
+        return self._requests_to(_nonce_path(user))
+
+    def auth_requests(self) -> list[httpx.Request]:
+        return self._requests_to(AUTH_PATH)
+
+    def multisig_config_requests(self, user: UserLike) -> list[httpx.Request]:
+        return self._requests_to(_multisig_config_path(user))
+
+    def add_signer_requests(self) -> list[httpx.Request]:
+        return self._requests_to(ADD_SIGNER_PATH)
+
+    def handle(self, request: httpx.Request) -> httpx.Response:
+        self.requests.append(request)
+        path = request.url.path
+        if path.startswith(NONCE_PATH_PREFIX):
+            return httpx.Response(200, json=self._next_nonce())
+
+        if path == AUTH_PATH:
+            return httpx.Response(
+                200, json={"token": AUTH_TOKEN, "expiry_ns": AUTH_TOKEN_EXPIRY_NS}
+            )
+
+        if path in self._routes:
+            return httpx.Response(200, json=self._routes[path])
+
+        return httpx.Response(404)
+
+    def _requests_to(self, path: str) -> list[httpx.Request]:
+        return [request for request in self.requests if request.url.path == path]
+
+    def _next_nonce(self) -> dict[str, Any]:
+        nonce_count = sum(path.startswith(NONCE_PATH_PREFIX) for path in self.paths)
+        return self._nonces[min(nonce_count, len(self._nonces)) - 1]
+
+
+def _nonce_path(user: UserLike) -> str:
+    return f"{NONCE_PATH_PREFIX}{to_user(user).public_key}"
+
+
+def _multisig_config_path(user: UserLike) -> str:
+    return f"/multisig/config/{to_user(user).public_key}"
+
+
+@pytest.fixture
+def mock_oms() -> MockOms:
+    return MockOms()
+
+
+@pytest.fixture(scope="session")
+def auth_token() -> str:
+    return AUTH_TOKEN
+
+
+@pytest.fixture(scope="session")
+def build_oms_client():
+    def build(oms: MockOms, user: UserLike) -> OrderBookClient:
+        http_client = httpx.AsyncClient(
+            base_url=ORDER_BOOK_URL, transport=httpx.MockTransport(oms.handle)
+        )
+        return OrderBookClient(ORDER_BOOK_URL, default_user=user, client=http_client)
+
+    return build
+
+
+@pytest.fixture(scope="session")
+def build_order_client(asset_id, build_oms_client):
+    def build(price_decimals: int, quantity_decimals: int) -> tuple[OrderBookClient, MockOms]:
+        market = MarketResponse(
+            asset_id=asset_id,
+            book_price_decimals=price_decimals,
+            book_quantity_decimals=quantity_decimals,
+        )
+        order_book = MockOms().with_market(market).with_created_order()
+        return build_oms_client(order_book, User()), order_book
+
+    return build

@@ -1,7 +1,9 @@
 import asyncio
 import json
+import logging
 
 import pytest
+from websockets.exceptions import ConnectionClosedError
 
 from tplus.client.orderbook import CONTROL_WS_PROTOCOL, encode_control_frame
 from tplus.exceptions import RateLimitError, ServerError
@@ -508,3 +510,146 @@ async def test_cancel_orders_via_control_uses_the_given_request_id(control_ws_cl
         {"type": "ack", "channel": "control", "request_id": "abc", "data": ACK, "error": None}
     )
     assert (await task).request_id == "abc"
+
+
+def build_amend_batch(user, order_id: str) -> BatchAmendOrderRequest:
+    return BatchAmendOrderRequest(
+        amends=[
+            create_amend_order_ob_request_payload(
+                order_id=order_id,
+                asset_identifier=ASSET_ID,
+                user_id=user.public_key,
+                new_quantity=1,
+                book_quantity_decimals=3,
+            )
+        ]
+    )
+
+
+def feed_event(control_ws, request_id: str, data: dict) -> None:
+    control_ws.feed(
+        {
+            "type": "event",
+            "channel": "control",
+            "request_id": request_id,
+            "data": data,
+            "error": None,
+        }
+    )
+
+
+@pytest.mark.anyio
+async def test_two_batches_naming_one_order_each_get_their_own_reply(
+    control_ws_client, control_ws, control_user
+):
+    first = asyncio.create_task(
+        control_ws_client._control_ws_send_amend_batch(
+            build_amend_batch(control_user, "oid1"), timeout=1.0
+        )
+    )
+    await asyncio.sleep(0)
+    second = asyncio.create_task(
+        control_ws_client._control_ws_send_amend_batch(
+            build_amend_batch(control_user, "oid1"), timeout=1.0
+        )
+    )
+    await asyncio.sleep(0)
+    first_id = control_ws.sent_frame(0)["request_id"]
+    second_id = control_ws.sent_frame(1)["request_id"]
+
+    # The book applies the first amend and refuses the second as stale; the first
+    # batch's reply arrives while both are in flight.
+    feed_event(control_ws, first_id, build_amend_response("oid1", "Received"))
+    feed_event(
+        control_ws,
+        second_id,
+        build_amend_response("oid1", "Rejected", reason="StaleAuthorizationRevision"),
+    )
+
+    first_status = (await first).batch_order_status[0]
+    second_status = (await second).batch_order_status[0]
+    assert (first_status.status, first_status.reason) == ("Received", None)
+    assert (second_status.status, second_status.reason) == (
+        "Rejected",
+        "StaleAuthorizationRevision",
+    )
+
+
+@pytest.mark.anyio
+async def test_a_finished_batch_leaves_another_batchs_pending_items(
+    control_ws_client, control_ws, control_user
+):
+    first = asyncio.create_task(
+        control_ws_client._control_ws_send_amend_batch(
+            build_amend_batch(control_user, "oid1"), timeout=0.05
+        )
+    )
+    await asyncio.sleep(0)
+    second = asyncio.create_task(
+        control_ws_client._control_ws_send_amend_batch(
+            build_amend_batch(control_user, "oid1"), timeout=1.0
+        )
+    )
+    await asyncio.sleep(0)
+    second_id = control_ws.sent_frame(1)["request_id"]
+
+    # The first batch gives up on its own item and must not take the second's with it.
+    with pytest.raises(asyncio.TimeoutError):
+        await first
+    feed_event(control_ws, second_id, build_amend_response("oid1", "Received"))
+
+    assert (await second).batch_order_status[0].status == "Received"
+
+
+@pytest.mark.anyio
+async def test_a_reply_settles_only_its_own_requests_item(
+    caplog, control_ws_client, control_ws, control_user
+):
+    task = asyncio.create_task(
+        control_ws_client._control_ws_send_amend_batch(
+            build_amend_batch(control_user, "oid1"), timeout=1.0
+        )
+    )
+    await asyncio.sleep(0)
+    request_id = control_ws.sent_frame()["request_id"]
+
+    # A reply to another request naming the same order, a late one for instance.
+    with caplog.at_level(logging.DEBUG, logger="tplus"):
+        feed_event(control_ws, "another-request", build_amend_response("oid1", "Rejected"))
+        feed_event(control_ws, request_id, build_amend_response("oid1", "Received"))
+
+        assert (await task).batch_order_status[0].status == "Received"
+
+    dropped = [r for r in caplog.records if "another-request" in r.message]
+    assert [r.levelno for r in dropped] == [logging.DEBUG], caplog.text
+
+
+@pytest.mark.anyio
+async def test_a_batch_create_naming_one_order_twice_is_refused_before_sending(
+    control_ws_client, control_ws, control_user
+):
+    batch = build_batch(control_user, "oid1", "oid2", "oid1")
+
+    with pytest.raises(ValueError, match="oid1"):
+        await control_ws_client._control_ws_send_batch(batch, timeout=1.0)
+
+    assert control_ws.sent == []
+    assert control_ws_client._pending_control == {}
+    assert control_ws_client._pending_control_batches == {}
+
+
+@pytest.mark.anyio
+async def test_a_failed_batch_send_leaves_nothing_registered(
+    mocker, control_ws_client, control_ws, control_user
+):
+    mocker.patch.object(
+        control_ws, "send", new=mocker.AsyncMock(side_effect=ConnectionClosedError(None, None))
+    )
+
+    with pytest.raises(ConnectionClosedError):
+        await control_ws_client._control_ws_send_batch(
+            build_batch(control_user, "oid1", "oid2"), timeout=1.0
+        )
+
+    assert control_ws_client._pending_control == {}
+    assert control_ws_client._pending_control_batches == {}

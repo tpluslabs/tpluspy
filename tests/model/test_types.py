@@ -1,7 +1,7 @@
 import pytest
 from pydantic import BaseModel
 
-from tplus.model.types import ChainID, UserPublicKey
+from tplus.model.types import ChainID, UserPublicKey, parse_int_or_prefixed_hex
 from tplus.utils.user import User
 
 
@@ -32,6 +32,18 @@ class TestChainID:
         chain_id = ChainID("000000000000aa36a7")
         my_dict = {chain_id: 123}
         assert my_dict[chain_id] == 123
+
+    @pytest.mark.parametrize("mode", ["validation", "serialization"])
+    def test_json_schema(self, mode):
+        class MyModel(BaseModel):
+            chain_id: ChainID
+
+        schema = MyModel.model_json_schema(mode=mode)
+        assert schema["properties"]["chain_id"] == {
+            "pattern": "^(0x)?[0-9a-fA-F]{18}$",
+            "title": "Chain Id",
+            "type": "string",
+        }
 
     @pytest.mark.parametrize("other", [None, 0, object()])
     def test_eq(self, other):
@@ -111,3 +123,28 @@ class TestUserPublicKey:
         user = User()
         model = MyModel(user=user)  # type: ignore
         assert model.user == user.public_key
+
+
+@pytest.mark.parametrize(
+    ("given", "expected"),
+    [
+        pytest.param("0x64", 100, id="lower-prefix"),
+        pytest.param("0X64", 100, id="upper-prefix"),
+        pytest.param("0x00ff", 255, id="leading-zero"),
+    ],
+)
+def test_parse_int_or_prefixed_hex_reads(given, expected):
+    assert parse_int_or_prefixed_hex(given) == expected
+
+
+@pytest.mark.parametrize(
+    ("given", "error"),
+    [
+        pytest.param(True, "expected an integer", id="bool"),
+        pytest.param(1.5, "expected an integer", id="float"),
+        pytest.param("0xzz", "invalid literal", id="bad-hex"),
+    ],
+)
+def test_parse_int_or_prefixed_hex_refuses(given, error):
+    with pytest.raises(ValueError, match=error):
+        parse_int_or_prefixed_hex(given)

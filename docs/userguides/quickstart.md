@@ -59,13 +59,18 @@ asyncio.run(main())
 
 See [Orders](./orders.md) for limit, market, replace, cancel, and batch flows.
 
+Prices and quantities are `Decimal` whole units; the client scales them by the market's
+decimals (see [Orders](./orders.md#prices-and-quantities)).
+
 ```{code-block} python
+from decimal import Decimal
+
 from tplus.model.limit_order import GTC
 
 response = await client.create_limit_order(
     asset_id=asset,
-    quantity=5,
-    price=1_000,
+    quantity=Decimal("5"),
+    price=Decimal("10.00"),
     side="Sell",
     time_in_force=GTC(),
 )

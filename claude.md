@@ -119,8 +119,8 @@ async with OrderBookClient(base_url="http://127.0.0.1:8000", default_user=user) 
 | Fetch the book                | `await md_client.get_orderbook_snapshot(asset_id)` *(MarketDataClient)*                                         |
 | K-lines / 24h ticker          | `await md_client.get_klines(asset_id)` / `await md_client.get_ticker(asset_id)` / `get_tickers()`              |
 | Public trades                 | `await md_client.get_trades()` / `get_trades_for_asset(asset_id)`                                              |
-| Place a limit order           | `await client.create_limit_order(quantity=5, price=1000, side="Sell", time_in_force=GTC(), asset_id=asset_id)` |
-| Place a market order          | `await client.create_market_order(side="Buy", base_quantity=10, asset_id=asset_id)`                            |
+| Place a limit order           | `await client.create_limit_order(quantity=Decimal("5"), price=Decimal("10.00"), side="Sell", time_in_force=GTC(), asset_id=asset_id)` |
+| Place a market order          | `await client.create_market_order(side="Buy", base_quantity=Decimal("10"), asset_id=asset_id)`                 |
 | Cancel an order               | `await client.cancel_order(order_id, asset_id)`                                                                |
 | Replace an order              | `await client.replace_order(original_order_id, asset_id, new_quantity=..., new_price=...)`                     |
 | Batch send                    | `await client.send_multiple_orders([req1, req2, ...])`                                                         |
@@ -132,6 +132,7 @@ async with OrderBookClient(base_url="http://127.0.0.1:8000", default_user=user) 
 | My solvency                   | `await client.get_user_solvency()`                                                                             |
 | Preview "close all positions" | `await client.get_close_all_positions_preview(sub_account_index=1)`                                            |
 | Transfer between sub-accounts | `await client.request_transfer(source, target, asset, amount, target_account_type)`; kind builders (`isolated`, `cross_margin`) live in `tplus.model.transfer`; account zero is funding. |
+| Run steps in order, each after the last completed | `await execute_ordered_batch(client, actions)` (`tplus.client.ordered_batch`; per-action `allow_failure`, default `False`, or `allow_all_failures`/`allow_no_failures`; client side, not atomic; CLI `tplus batch run`) |
 | Stream order events           | `async for ev in client.stream_orders(): ...`                                                                  |
 | Stream my positions           | `async for update in client.stream_user_positions(): ...`                                                      |
 | Stream finalized trades       | `async for t in md_client.stream_finalized_trades(): ...` *(MarketDataClient)*                                  |
@@ -180,7 +181,7 @@ Quick rules so Claude doesn't get this wrong:
 
 ## Quantities, prices, decimals
 
-All on-the-wire quantities and prices are **integers in the book's native units**. The book's price/quantity decimals come from `Market` (`book_price_decimals`, `book_quantity_decimals`) and `OrderBookClient` caches them per asset. To convert human-readable amounts to book units, use helpers in `tplus.utils.amount` and `tplus.utils.decimals`. Internal inventory values are normalized to 1e18 (`INVENTORY_DECIMALS`).
+All on-the-wire quantities and prices are **integers in the book's native units**. The book's price/quantity decimals come from `Market` (`book_price_decimals`, `book_quantity_decimals`) and `OrderBookClient` caches them per asset. Order methods take prices, trigger prices and quantities as `Decimal` in whole units and scale them; to send book units, build the request and pass it to `send_order`. Internal inventory values are normalized to 1e18 (`INVENTORY_DECIMALS`).
 
 ## Time-in-force
 
@@ -198,6 +199,7 @@ web3.py backend — point it at a node via `WEB3_PROVIDER_URI` (or `tplus.evm.us
 
 ```python
 from tplus.evm.contracts import vault, registry
+
 registry.getRiskCouncil()
 registry.getAssets()
 vault.getApprovedSettlers()
@@ -212,6 +214,7 @@ Ape backend — auto-detected when Ape is connected; use Ape's network chooser, 
 - `rest_usage.py` — REST client end-to-end.
 - `websocket_usage.py` — multi-stream WS via `asyncio.gather`.
 - `deposit.py`, `vaults.py`, `settlement.py`, `decimals.py`, `two_users_trade.py` — focused recipes.
+- `ordered_batch.py`: a client-side ordered batch that sells, clears the position and sweeps the balance.
 
 ## Errors to catch
 

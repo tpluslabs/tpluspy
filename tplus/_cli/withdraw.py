@@ -18,6 +18,7 @@ from tplus.cli_tools import (
     output_format_option,
     render,
 )
+from tplus.model.withdrawal import WithdrawalApproved
 
 if TYPE_CHECKING:
     from tplus.evm.managers.withdraw import WithdrawalManager
@@ -71,25 +72,22 @@ def _list(cli_ctx: CLIContext, output_format: str, no_pager: bool, user_pubkey: 
 
     if output_format == "raw":
         echo_with_pager(
-            [json.dumps(wd, indent=2, default=str) for wd in queued],
+            [withdrawal.model_dump_json(indent=2) for withdrawal in queued],
             no_pager=no_pager,
         )
         return
 
-    records = []
-    for wd in queued:
-        raw_status = wd.get("status")
-        status = raw_status if isinstance(raw_status, dict) else {}
-        records.append(
-            {
-                "asset": wd.get("asset"),
-                "amount": wd.get("amount"),
-                "nonce": wd.get("nonce"),
-                "target": wd.get("target"),
-                "tplus_user": wd.get("tplus_user"),
-                "status": status.get("type", raw_status),
-            }
-        )
+    records = [
+        {
+            "asset": str(withdrawal.asset),
+            "amount": withdrawal.amount,
+            "nonce": withdrawal.nonce,
+            "target": str(withdrawal.target),
+            "tplus_user": str(withdrawal.user),
+            "status": withdrawal.status.type,
+        }
+        for withdrawal in queued
+    ]
     render(records, output_format, no_pager=no_pager)
 
 
@@ -106,15 +104,14 @@ def _signatures(cli_ctx: CLIContext, user_pubkey: str | None, nonce: int | None)
     client = cli_ctx.withdrawal_client()
     queued = asyncio.run(client.get_withdrawal_status(pubkey))
 
-    result = {}
-    for wd in queued:
-        if nonce is not None and wd.get("nonce") != nonce:
-            continue
-        status = wd.get("status")
-        if not isinstance(status, dict) or status.get("type") != "approved":
-            continue
-        result[wd.get("nonce")] = status.get("approvals")
-
+    result = {
+        withdrawal.nonce: [
+            approval.model_dump(mode="json") for approval in withdrawal.status.approvals
+        ]
+        for withdrawal in queued
+        if isinstance(withdrawal.status, WithdrawalApproved)
+        and (nonce is None or withdrawal.nonce == nonce)
+    }
     click.echo(json.dumps(result, indent=2, default=str))
 
 
@@ -181,7 +178,13 @@ if _EVM_AVAILABLE:
     @tplus_account_option()
     @account_option()
     @_withdrawal_options
-    @click.option("--poll-interval", type=float, default=2.0, show_default=True)
+    @click.option(
+        "--poll-interval",
+        type=click.FloatRange(min=1),
+        default=2.0,
+        show_default=True,
+        help="Seconds between withdrawal status reads, at least 1.",
+    )
     @click.option("--poll-timeout", type=float, default=60.0, show_default=True)
     @pass_cli_context
     def _execute(

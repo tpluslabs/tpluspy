@@ -3,12 +3,6 @@ import pytest
 from tplus.client import ClearingEngineClient
 from tplus.model.chain_address import ChainAddress
 from tplus.model.types import ChainID
-from tplus.utils.user import User
-
-
-@pytest.fixture(scope="module")
-def user() -> User:
-    return User()
 
 
 @pytest.fixture(scope="module")

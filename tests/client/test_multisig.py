@@ -1,7 +1,6 @@
 import json
 from typing import Any
 
-import httpx
 import pytest
 
 from tplus.client.orderbook import OrderBookClient
@@ -11,46 +10,25 @@ from tplus.utils.user import DelegatedUser, User
 
 
 @pytest.mark.anyio
-async def test_get_multisig_config_fetches_authenticated_user():
+async def test_get_multisig_config_fetches_authenticated_user(
+    build_oms_client, mock_oms, auth_token
+):
     user = User()
     expected = {
         "master_weight": 2,
         "signers": [],
         "thresholds": {"low": 1, "medium": 1, "high": 2},
     }
-    seen_paths: list[str] = []
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        seen_paths.append(request.url.path)
-        if request.url.path.startswith("/nonce/"):
-            return httpx.Response(200, json={"value": "n"})
-        if request.url.path == "/auth":
-            return httpx.Response(
-                200,
-                json={"token": "tok", "expiry_ns": 9_999_999_999_999_999_999},
-            )
-        if request.url.path == f"/multisig/config/{user.public_key}":
-            assert request.headers["Authorization"] == "Bearer tok"
-            assert request.headers["User-Id"] == user.public_key
-            return httpx.Response(200, json=expected)
-        return httpx.Response(404)
-
-    httpx_client = httpx.AsyncClient(
-        base_url="http://test",
-        transport=httpx.MockTransport(handler),
-    )
-    client = OrderBookClient(
-        "http://test",
-        default_user=user,
-        client=httpx_client,
-    )
+    oms = mock_oms.with_multisig_config(user, expected)
+    client = build_oms_client(oms, user)
 
     assert await client.get_multisig_config() == expected
-    assert seen_paths == [
-        f"/nonce/{user.public_key}",
-        "/auth",
-        f"/multisig/config/{user.public_key}",
-    ]
+    (nonce_request,) = oms.nonce_requests(user)
+    (auth_request,) = oms.auth_requests()
+    (config_request,) = oms.multisig_config_requests(user)
+    assert oms.requests == [nonce_request, auth_request, config_request]
+    assert config_request.headers["Authorization"] == f"Bearer {auth_token}"
+    assert config_request.headers["User-Id"] == user.public_key
 
     await client.close()
 
@@ -93,44 +71,24 @@ async def test_get_multisig_config_returns_default_when_not_stored():
 
 
 @pytest.mark.anyio
-async def test_add_multisig_signer_authenticates_before_fetching_request_nonce():
+async def test_add_multisig_signer_authenticates_before_fetching_request_nonce(
+    build_oms_client, mock_oms, auth_token
+):
     user = User()
     signer = User()
-    seen_paths: list[str] = []
-    add_payload: dict[str, Any] = {}
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        nonlocal add_payload
-        seen_paths.append(request.url.path)
-        if request.url.path == f"/nonce/{user.public_key}":
-            if seen_paths.count(request.url.path) == 1:
-                return httpx.Response(200, json={"value": "auth-nonce"})
-            assert request.headers["Authorization"] == "Bearer tok"
-            return httpx.Response(200, json={"value": "request-nonce", "ce_nonce": 7})
-        if request.url.path == "/auth":
-            return httpx.Response(
-                200,
-                json={"token": "tok", "expiry_ns": 9_999_999_999_999_999_999},
-            )
-        if request.url.path == "/multisig/add-signer":
-            assert request.headers["Authorization"] == "Bearer tok"
-            add_payload = json.loads(request.content)
-            return httpx.Response(200, json={"added": True})
-        return httpx.Response(404)
-
-    httpx_client = httpx.AsyncClient(
-        base_url="http://test",
-        transport=httpx.MockTransport(handler),
+    oms = mock_oms.with_added_multisig_signer().with_nonces(
+        {"value": "auth-nonce"}, {"value": "request-nonce", "ce_nonce": 7}
     )
-    client = OrderBookClient("http://test", default_user=user, client=httpx_client)
+    client = build_oms_client(oms, user)
 
     assert await client.add_multisig_signer(signer) == {"added": True}
-    assert seen_paths == [
-        f"/nonce/{user.public_key}",
-        "/auth",
-        f"/nonce/{user.public_key}",
-        "/multisig/add-signer",
-    ]
+    auth_nonce_request, request_nonce_request = oms.nonce_requests(user)
+    (auth_request,) = oms.auth_requests()
+    (add_request,) = oms.add_signer_requests()
+    assert oms.requests == [auth_nonce_request, auth_request, request_nonce_request, add_request]
+    assert request_nonce_request.headers["Authorization"] == f"Bearer {auth_token}"
+    assert add_request.headers["Authorization"] == f"Bearer {auth_token}"
+    add_payload = json.loads(add_request.content)
     assert add_payload["inner"] == {
         "user": user.public_key,
         "oms_nonce": "request-nonce",
@@ -151,31 +109,12 @@ async def test_add_multisig_signer_authenticates_before_fetching_request_nonce()
 @pytest.mark.anyio
 @pytest.mark.parametrize("max_multisig_permission_level", [None, "low", "medium", "high"])
 async def test_add_multisig_signer_signs_max_multisig_permission_level_only_when_given(
-    max_multisig_permission_level,
+    build_oms_client, max_multisig_permission_level, mock_oms
 ):
     user = User()
     signer = User()
-    add_payload: dict[str, Any] = {}
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        nonlocal add_payload
-        if request.url.path == f"/nonce/{user.public_key}":
-            return httpx.Response(200, json={"value": "nonce", "ce_nonce": 7})
-        if request.url.path == "/auth":
-            return httpx.Response(
-                200,
-                json={"token": "tok", "expiry_ns": 9_999_999_999_999_999_999},
-            )
-        if request.url.path == "/multisig/add-signer":
-            add_payload = json.loads(request.content)
-            return httpx.Response(200, json={"added": True})
-        return httpx.Response(404)
-
-    httpx_client = httpx.AsyncClient(
-        base_url="http://test",
-        transport=httpx.MockTransport(handler),
-    )
-    client = OrderBookClient("http://test", default_user=user, client=httpx_client)
+    oms = mock_oms.with_added_multisig_signer().with_nonces({"value": "nonce", "ce_nonce": 7})
+    client = build_oms_client(oms, user)
 
     kwargs = (
         {}
@@ -183,6 +122,8 @@ async def test_add_multisig_signer_signs_max_multisig_permission_level_only_when
         else {"max_multisig_permission_level": max_multisig_permission_level}
     )
     assert await client.add_multisig_signer(signer, **kwargs) == {"added": True}
+    (add_request,) = oms.add_signer_requests()
+    add_payload = json.loads(add_request.content)
 
     expected_inner: dict[str, Any] = {
         "user": user.public_key,
@@ -207,40 +148,21 @@ async def test_add_multisig_signer_signs_max_multisig_permission_level_only_when
 
 
 @pytest.mark.anyio
-async def test_add_multisig_signer_supports_delegated_authorizer():
+async def test_add_multisig_signer_supports_delegated_authorizer(build_oms_client, mock_oms):
     account = User()
     credential = User()
     delegated = DelegatedUser(account.public_key, credential)
     signer = User()
-    nonce_calls = 0
-    auth_payload: dict[str, Any] = {}
-    add_payload: dict[str, Any] = {}
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        nonlocal nonce_calls, auth_payload, add_payload
-        if request.url.path == f"/nonce/{account.public_key}":
-            nonce_calls += 1
-            if nonce_calls == 1:
-                return httpx.Response(200, json={"value": "auth-nonce"})
-            return httpx.Response(200, json={"value": "request-nonce", "ce_nonce": 8})
-        if request.url.path == "/auth":
-            auth_payload = json.loads(request.content)
-            return httpx.Response(
-                200,
-                json={"token": "tok", "expiry_ns": 9_999_999_999_999_999_999},
-            )
-        if request.url.path == "/multisig/add-signer":
-            add_payload = json.loads(request.content)
-            return httpx.Response(200, json={"added": True})
-        return httpx.Response(404)
-
-    httpx_client = httpx.AsyncClient(
-        base_url="http://test",
-        transport=httpx.MockTransport(handler),
+    oms = mock_oms.with_added_multisig_signer().with_nonces(
+        {"value": "auth-nonce"}, {"value": "request-nonce", "ce_nonce": 8}
     )
-    client = OrderBookClient("http://test", default_user=delegated, client=httpx_client)
+    client = build_oms_client(oms, delegated)
 
     assert await client.add_multisig_signer(signer) == {"added": True}
+    (auth_request,) = oms.auth_requests()
+    (add_request,) = oms.add_signer_requests()
+    auth_payload = json.loads(auth_request.content)
+    add_payload = json.loads(add_request.content)
     assert auth_payload["user_id"] == account.public_key
     assert auth_payload["signature"] == []
     assert add_payload["inner"]["user"] == account.public_key

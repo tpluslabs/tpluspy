@@ -72,6 +72,32 @@ async def test_get_order_reads_the_tplus_order_id(mock_client, live_book_order):
 
 
 @pytest.mark.anyio
+async def test_get_order_reads_the_parent_order_id(mock_client, book_order):
+    """A child order's view names its parent order by order id; an order without a parent
+    reads ``None``."""
+    client, request = mock_client
+    request.return_value = {
+        **book_order.model_dump(mode="json"),
+        "parent_id": "parent-1",
+        "tplus_order_id": "0xb2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2",
+        "parent_tplus_order_id": "0xa1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+    }
+
+    child = await client.get_order("order-1")
+
+    assert child.parent_id == "parent-1"
+    assert child.parent_tplus_order_id == "0xa1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+
+    request.return_value = {
+        **book_order.model_dump(mode="json"),
+        "tplus_order_id": "0xa1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+        "parent_tplus_order_id": None,
+    }
+
+    assert (await client.get_order("order-1")).parent_tplus_order_id is None
+
+
+@pytest.mark.anyio
 async def test_get_orders_returns_every_order(mock_client, ended_book_order, live_book_order):
     client, request = mock_client
     request.return_value = [

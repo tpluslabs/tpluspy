@@ -1,5 +1,9 @@
-from typing import Literal, get_args
+from decimal import Decimal
+from typing import Annotated, Any, Literal, get_args
 
+from pydantic import BeforeValidator, Field
+from pydantic import NonNegativeInt as PydanticNonNegativeInt
+from pydantic import PositiveInt as PydanticPositiveInt
 from pydantic_core.core_schema import (
     no_info_before_validator_function,
     no_info_plain_validator_function,
@@ -10,6 +14,36 @@ from tplus.model.registry_asset import RegistryChainId
 from tplus.utils.serializers import hex_serialize_no_prefix
 
 U64_MAX = (1 << 64) - 1
+
+
+def parse_int_or_prefixed_hex(value: Any) -> Any:
+    """Turn a ``0x``-prefixed hex string into an int and refuse floats and bools."""
+    if isinstance(value, bool | float):
+        raise ValueError(f"expected an integer, got {value!r}")
+
+    if isinstance(value, str) and value.lower().startswith("0x"):
+        return int(value, 16)
+
+    return value
+
+
+PositiveInt = Annotated[PydanticPositiveInt, BeforeValidator(parse_int_or_prefixed_hex)]
+"""Pydantic's ``PositiveInt``, also accepting a ``0x`` hex string."""
+
+NonNegativeInt = Annotated[PydanticNonNegativeInt, BeforeValidator(parse_int_or_prefixed_hex)]
+"""Pydantic's ``NonNegativeInt``, also accepting a ``0x`` hex string."""
+
+
+def refuse_number(value: Any) -> Any:
+    """Refuse an ``int`` or ``float``, the form a JSON number arrives in."""
+    if isinstance(value, int | float):
+        raise ValueError("Write prices and quantities as a Decimal, or as a string in JSON")
+
+    return value
+
+
+WholeUnits = Annotated[Decimal, Field(gt=0), BeforeValidator(refuse_number)]
+"""A positive ``Decimal`` in whole units, written as a string in JSON."""
 
 MultisigPermissionLevel = Literal["low", "medium", "high"]
 """A multisig permission level, ordered low < medium < high."""
@@ -134,6 +168,13 @@ class ChainID(str):
         Accepts str, bytes, or dict.
         """
         return no_info_plain_validator_function(cls._validator)
+
+    @classmethod
+    def __get_pydantic_json_schema__(cls, core_schema, handler):
+        """
+        The JSON form of a ChainID: 9 bytes as a hex string, with or without the 0x prefix.
+        """
+        return {"type": "string", "pattern": "^(0x)?[0-9a-fA-F]{18}$"}
 
     @classmethod
     def _validator(cls, value: str | bytes | dict) -> "ChainID":

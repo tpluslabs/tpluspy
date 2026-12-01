@@ -58,7 +58,7 @@ class AssetIdentifier(ChainAddress):
     def _validate_input(cls, data: Any) -> Any:
         # Index.
         if isinstance(data, int) or isinstance(data, str) and data.isnumeric():
-            return f"{data}"
+            return f"{int(data)}"
 
         return validate_chain_address(data)
 
@@ -79,3 +79,10 @@ class AssetIdentifier(ChainAddress):
             raise ValueError("Indexed asset identifiers do not have an address.")
 
         return super().evm_address
+
+
+USD_INDEX = 0
+"""Registry index of the canonical USD asset."""
+
+USD = AssetIdentifier(USD_INDEX)
+"""The canonical USD asset."""

@@ -1,47 +1,38 @@
 import pytest
 
+from tests.conftest import EXAMPLE_TOKEN, EXAMPLE_TOKEN_ADDRESS32, EXAMPLE_TOKEN_HEX
 from tplus.model.asset_identifier import ChainAddress
 
 
 class TestChainAddress:
-    @pytest.fixture(scope="class")
-    def chain_address(self):
-        return ChainAddress.from_str("62622E77D1349Face943C6e7D5c01C61465FE1dc@000000000000aa36a7")
-
-    def test_from_evm_address(self):
-        evm_address = "62622E77D1349Face943C6e7D5c01C61465FE1dc"
-        chain_address = ChainAddress.from_evm_address(evm_address, 123)
-        assert chain_address.evm_address == f"0x{evm_address}"
+    def test_from_evm_address(self, example_token_hex):
+        chain_address = ChainAddress.from_evm_address(example_token_hex, 123)
+        assert chain_address.evm_address == f"0x{example_token_hex}"
         assert chain_address.chain_id.vm_id == 123
 
-    def test_address(self, chain_address):
-        assert (
-            chain_address.address
-            == "62622e77d1349face943c6e7d5c01c61465fe1dc000000000000000000000000"
-        )
-        assert chain_address.chain_hex == "000000000000aa36a7"
-        assert f"{chain_address.address}@{chain_address.chain_hex}" == str(chain_address)
+    def test_address(self, example_token_sepolia_asset, example_token_address32):
+        assert example_token_sepolia_asset.address == example_token_address32
+        assert example_token_sepolia_asset.chain_hex == "000000000000aa36a7"
+        assert f"{example_token_sepolia_asset}" == f"{example_token_address32}@000000000000aa36a7"
 
-    def test_evm_address(self, chain_address):
+    def test_evm_address(self, example_token_sepolia_asset, example_token):
         """
         Evm address should be 20 bytes and checksummed.
         """
-        assert chain_address.evm_address == "0x62622E77D1349Face943C6e7D5c01C61465FE1dc"
+        assert example_token_sepolia_asset.evm_address == example_token
 
     @pytest.mark.parametrize(
         "key,expected",
         (
+            pytest.param(bytes.fromhex(EXAMPLE_TOKEN_HEX), True, id="20-bytes"),
+            pytest.param(EXAMPLE_TOKEN, True, id="checksummed-str"),
             pytest.param(
-                bytes.fromhex("62622e77d1349face943c6e7d5c01c61465fe1dc"), True, id="20-bytes"
-            ),
-            pytest.param("0x62622E77D1349Face943C6e7D5c01C61465FE1dc", True, id="checksummed-str"),
-            pytest.param(
-                bytes.fromhex("62622e77d1349face943c6e7d5c01c61465fe1dc".ljust(64, "0")),
+                bytes.fromhex(EXAMPLE_TOKEN_ADDRESS32),
                 True,
                 id="left-aligned-32-bytes",
             ),
             pytest.param(
-                bytes.fromhex("62622e77d1349face943c6e7d5c01c61465fe1dc".rjust(64, "0")),
+                bytes.fromhex(EXAMPLE_TOKEN_HEX.rjust(64, "0")),
                 False,
                 id="right-aligned-32-bytes",
             ),
@@ -49,23 +40,17 @@ class TestChainAddress:
             pytest.param(1, False, id="not-an-address"),
         ),
     )
-    def test_contains(self, chain_address, key, expected):
-        assert (key in chain_address) is expected
+    def test_contains(self, example_token_sepolia_asset, key, expected):
+        assert (key in example_token_sepolia_asset) is expected
 
-    def test_chain_id(self, chain_address):
-        assert chain_address.chain_id.vm_id == 11155111
+    def test_chain_id(self, example_token_sepolia_asset):
+        assert example_token_sepolia_asset.chain_id.vm_id == 11155111
 
-    def test_model_validate_vault_entry_dict(self):
-        entry = {
-            "chainId": 42161,
-            "routingId": 0,
-            "address": "0x62622e77d1349FAce943c6E7D5C01C61465fe1Dc",
-        }
+    def test_model_validate_vault_entry_dict(self, example_token_hex, example_token_address32):
+        miscased_token = f"0x{example_token_hex.swapcase()}"
+        entry = {"chainId": 42161, "routingId": 0, "address": miscased_token}
         chain_address = ChainAddress.model_validate(entry)
-        assert (
-            str(chain_address)
-            == "62622e77d1349face943c6e7d5c01c61465fe1dc000000000000000000000000@00000000000000a4b1"
-        )
+        assert f"{chain_address}" == f"{example_token_address32}@00000000000000a4b1"
         assert chain_address.chain_id.vm_id == 42161
         assert chain_address.chain_id.routing_id == 0
         assert chain_address.chain_hex == "00000000000000a4b1"
