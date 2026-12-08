@@ -14,6 +14,7 @@ from tplus.cli_tools.options import (
     registry_address_option,
     resolve_universe,
     tplus_network_option,
+    transfer_amount_option,
     universe_option,
     vault_address_option,
 )
@@ -44,6 +45,7 @@ __all__ = [
     "render",
     "resolve_universe",
     "tplus_network_option",
+    "transfer_amount_option",
     "universe_option",
     "vault_address_option",
 ]

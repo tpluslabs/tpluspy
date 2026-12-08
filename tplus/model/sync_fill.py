@@ -84,13 +84,16 @@ SyncFillEvent = SyncSettlementApproved | SyncFillFailure
 
 
 def parse_sync_fill_event(item: dict[str, Any]) -> SyncFillEvent:
-    """Parse one ``/sync/pending-fills`` message (v0 payload or v1 envelope)."""
+    """Parse one sync fill message: a bare payload, or a v1 envelope of
+    ``/sync/pending-fills`` or of the ``pending-fills`` channel of ``/stream``."""
     channel = None
     if "data" in item and isinstance(item.get("data"), dict) and "channel" in item:
         channel = item.get("channel")
         item = item["data"]
-    # v1 names the frame; v0 sends the bare payload, where only the failure carries a
-    # reason (an approval carries the approval itself).
-    if channel == "sync-fill-failed" or (channel is None and "reason" in item):
+    # v1 names the frame after its kind. v0 and ``/stream`` (channel ``pending-fills``)
+    # do not: there only the failure carries a reason.
+    if channel == "sync-fill-failed":
         return SyncFillFailure.model_validate(item)
-    return SyncSettlementApproved.model_validate(item)
+    if channel == "sync-settlement-approved" or "reason" not in item:
+        return SyncSettlementApproved.model_validate(item)
+    return SyncFillFailure.model_validate(item)

@@ -57,10 +57,8 @@ class MissingClientUserError(BaseTplusException):
         super().__init__(message)
 
 
-class OrderScaleError(BaseTplusException, ValueError):
-    """
-    An order price or quantity that does not convert to the book's integer units.
-    """
+class ScaleError(BaseTplusException, ValueError):
+    """A whole-units amount that is not a ``Decimal`` or does not scale to integer units."""
 
     def __init__(self, field: str, value: object, message: str):
         self.field = field

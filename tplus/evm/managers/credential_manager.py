@@ -2,7 +2,7 @@ from typing import TYPE_CHECKING
 
 from tplus.evm.address import public_key_to_address
 from tplus.evm.contracts import AddressType, CredentialManager, DepositVault
-from tplus.evm.governance import to_operator_key
+from tplus.evm.governance import decode_public_key, to_operator_key
 from tplus.evm.managers.evm import ChainConnectedManager
 from tplus.model.asset_identifier import ChainAddress
 from tplus.model.config import ChainConfig
@@ -123,7 +123,11 @@ class CredentialManagerOwner(ChainConnectedManager):
             signer_key = await self.ce.admin.get_verifying_key()
 
         return self.credential_manager.attest_signer(
-            self.operator_keys[0], public_key_to_address(signer_key), sender=sender, **tx_kwargs
+            self.operator_keys[0],
+            public_key_to_address(signer_key),
+            sender=sender,
+            runtime_public_key=decode_public_key(signer_key),
+            **tx_kwargs,
         )
 
     def ensure_intra_chain_strategy(

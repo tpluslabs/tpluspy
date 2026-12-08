@@ -1,11 +1,7 @@
 from decimal import Decimal
 from enum import Enum
-from typing import Annotated
 
-from pydantic import BaseModel, PlainSerializer
-
-InventoryAmount = Annotated[int, PlainSerializer(str, when_used="json")]
-"""An amount in inventory units (1e18), written as a base-10 string in JSON."""
+from pydantic import BaseModel
 
 
 class ActionOutcome(str, Enum):
@@ -64,8 +60,8 @@ class ActionResult(BaseModel):
     nonce: int | None = None
     """The signed nonce a transfer or position clear was sent with."""
 
-    amount: InventoryAmount | None = None
-    """The amount a transfer was sent with, in inventory units (1e18)."""
+    amount: Decimal | None = None
+    """The amount a transfer was sent with, in whole units."""
 
     matures_at_ns: int | None = None
     """The earliest time a queued transfer's remainder can fill."""

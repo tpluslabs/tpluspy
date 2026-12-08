@@ -4,7 +4,7 @@ from typing import Annotated, Any
 from pydantic import BaseModel, SerializeAsAny, Strict, model_serializer, model_validator
 from typing_extensions import Self
 
-from tplus.exceptions import OrderScaleError
+from tplus.exceptions import ScaleError
 from tplus.model.market import Market
 from tplus.model.order_id import UserOrderId
 from tplus.utils.decimals import to_book_units
@@ -21,7 +21,7 @@ class PriceTrigger(BaseModel):
 
     def get_book_price(self) -> int:
         if not isinstance(self.price, int):
-            raise OrderScaleError(
+            raise ScaleError(
                 "trigger_price",
                 self.price,
                 f"trigger_price {self.price} is not in book units; "

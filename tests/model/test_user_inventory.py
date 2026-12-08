@@ -40,6 +40,27 @@ def test_parse_funding_account_preserves_token_balances(example_token_address32)
     assert inventory.is_mm is False
 
 
+def test_parse_trading_account_reads_noncollateralized_balances():
+    inventory = parse_user_inventory(
+        {
+            "accounts": {
+                "1": {
+                    "kind": "cross_margin",
+                    "spot_token_balances": {},
+                    "spot_canonical_balances": {"3": "30"},
+                    "noncollateralized_balances": {"3": "10"},
+                    "margin_positions": {},
+                },
+            },
+            "is_mm": False,
+        }
+    )
+
+    account = inventory.accounts[1]
+    assert account.noncollateralized_balances == {"3": Decimal("10")}
+    assert account.spot_canonical_balances.spot_account_balance == {"3": Decimal("30")}
+
+
 def test_parse_trading_account_settlement_locks():
     token = "62622e77d1349face943c6e7d5c01c61465fe1dc000000000000000000000000@000000000000007a69"
     inventory = parse_user_inventory(

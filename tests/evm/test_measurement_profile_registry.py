@@ -30,8 +30,7 @@ def test_measurement_profile_registry_sets_profiles_through_the_committee(
     )
 
     assert manager.measurementProfileRegistry() == profile_registry.address
-    assert [
-        tuple(map(bytes, profile))
-        for profile in profile_registry.profiles(MeasurementProfileRegistry.CLEARING_ENGINE_KIND)
-    ] == profiles
+    stored = profile_registry.profiles(MeasurementProfileRegistry.CLEARING_ENGINE_KIND)
+    assert [tuple(map(bytes, profile)) for profile in stored] == profiles
+    assert profile_registry.clearingEngineProfiles() == stored
     assert not profile_registry.profiles(MeasurementProfileRegistry.CLEARING_ENGINE_KIND + 1)

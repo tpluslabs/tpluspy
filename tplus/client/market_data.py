@@ -17,7 +17,7 @@ from tplus.model.klines import (
 )
 from tplus.model.open_interest import OpenInterest, parse_open_interest
 from tplus.model.order import UserOrdersPage, parse_user_orders_page
-from tplus.model.orderbook import OrderBook, OrderBookDiff
+from tplus.model.orderbook import DepthTop, OrderBook, OrderBookDiff
 from tplus.model.position_basis import PositionBasisResponse, parse_position_basis
 from tplus.model.sub_account import SubAccountNamesResponse
 from tplus.model.ticker import Ticker, parse_tickers
@@ -44,9 +44,15 @@ class MarketDataClient(AuthenticatedClient):
     def __init__(self, base_url: str = DEFAULT_BASE_URL, **kwargs: Any) -> None:
         super().__init__(base_url, **kwargs)
 
-    async def get_orderbook_snapshot(self, asset_id: AssetIdentifier) -> OrderBook:
-        """Current order-book snapshot for `asset_id`."""
-        response = await self._get(f"/marketdepth/{asset_id}", requires_auth=False)
+    async def get_orderbook_snapshot(
+        self, asset_id: AssetIdentifier, limit: int | None = None
+    ) -> OrderBook:
+        """Best levels per side (default 50); use ``limit=-1`` for a complete book.
+
+        A snapshot used with depth diffs must request the complete book.
+        """
+        params = {"limit": limit} if limit is not None else None
+        response = await self._get(f"/marketdepth/{asset_id}", params=params, requires_auth=False)
         if not isinstance(response, dict):
             raise ValueError(f"Invalid response for order book snapshot: {response}")
 
@@ -54,6 +60,24 @@ class MarketDataClient(AuthenticatedClient):
             return OrderBook(**response)
         except TypeError as err:
             raise ValueError(f"Could not parse order book snapshot: {response}") from err
+
+    async def get_sync_book_snapshot(self, asset_id: AssetIdentifier, mm_pubkey: str) -> OrderBook:
+        """Depth of `mm_pubkey`'s sync book on `asset_id`, apart from the market's own depth.
+
+        Empty with `stale=True` until the orderbook has published that sync book.
+        Cluster-internal, as the two sync-book streams: the market data service serves it
+        directly and the API gateway does not route it. `mm_pubkey` is 64 lowercase hex
+        characters; keep it away from end users.
+        """
+        path = f"/internal/syncdepth/{asset_id}/{mm_pubkey}"
+        response = await self._get(path, requires_auth=False)
+        if not isinstance(response, dict):
+            raise ValueError(f"Invalid response for sync book snapshot: {response}")
+
+        try:
+            return OrderBook(**response)
+        except TypeError as err:
+            raise ValueError(f"Could not parse sync book snapshot: {response}") from err
 
     async def get_klines(
         self,
@@ -466,6 +490,25 @@ class MarketDataClient(AuthenticatedClient):
         path = f"/marketdepth/diff/{asset_id}"
         async for diff in self._stream_ws(path, lambda d: OrderBookDiff(**d), requires_auth=False):
             yield diff
+
+    async def stream_sync_book_depth(
+        self, asset_id: AssetIdentifier, mm_pubkey: str
+    ) -> AsyncIterator[OrderBookDiff]:
+        """Depth diffs of `mm_pubkey`'s sync book on `asset_id`. Cluster-internal."""
+        path = f"/internal/syncdepth/diff/{asset_id}/{mm_pubkey}"
+        async for diff in self._stream_ws(path, lambda d: OrderBookDiff(**d), requires_auth=False):
+            yield diff
+
+    async def stream_sync_book_depth_top(
+        self, asset_id: AssetIdentifier, mm_pubkey: str
+    ) -> AsyncIterator[DepthTop]:
+        """Top of `mm_pubkey`'s sync book on `asset_id`, then each change. Cluster-internal.
+
+        Both sides are `None` once the sync book stops.
+        """
+        path = f"/internal/syncdepth/top/{asset_id}/{mm_pubkey}"
+        async for top in self._stream_ws(path, DepthTop.model_validate, requires_auth=False):
+            yield top
 
     async def stream_klines(self, asset_id: AssetIdentifier) -> AsyncIterator[Timebar]:
         """Candlestick (kline) updates for `asset_id`."""

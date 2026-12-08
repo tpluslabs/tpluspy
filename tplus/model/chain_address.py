@@ -3,6 +3,7 @@ from typing import Any
 
 from eth_pydantic_types.hex.bytes import HexBytes32
 from pydantic import RootModel, model_serializer, model_validator
+from typing_extensions import Self
 
 from tplus.model.types import ChainID
 from tplus.utils.address import to_evm_address
@@ -93,11 +94,11 @@ class ChainAddress(RootModel[str]):
     """
 
     @classmethod
-    def from_str(cls, value: str) -> "ChainAddress":
+    def from_str(cls, value: str) -> Self:
         return cls(root=value)
 
     @classmethod
-    def from_evm_address(cls, value: str, chain_id: int | ChainID) -> "ChainAddress":
+    def from_evm_address(cls, value: str, chain_id: int | ChainID) -> Self:
         value = value.lower().removeprefix("0x")
         value = value.ljust(64, "0")
 

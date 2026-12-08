@@ -22,6 +22,28 @@ The async-context-manager form ensures HTTP and WebSocket connections are
 closed cleanly. Pass `use_ws_control=True` to route create / replace / cancel
 calls over a persistent `/control` WebSocket instead of HTTP.
 
+Pass `use_ws_stream=True` instead to use the `/stream` WebSocket: one socket for the
+same control requests and for the event channels you subscribe to.
+
+```python
+async with OrderBookClient(user, base_url="http://127.0.0.1:8000", use_ws_stream=True) as client:
+    await client.subscribe_stream(["orders", "user-trades"])
+    async for event in client.stream_events():
+        print(event.channel, event.parse())
+```
+
+The channels are listed in `tplus.model.stream.STREAM_CHANNELS`. A socket starts with no
+subscription, and events from before a subscription are not replayed. Only one
+`stream_events` iterator may be active per client; close it before starting another.
+The client buffers up to 1,024 events. A full buffer closes the socket and raises
+`ConnectionError` with a resync message. Other disconnects also raise `ConnectionError`;
+a server resync error raises `OmsError`, preserving its code, message and details.
+After any of these errors, re-fetch REST state and subscribe again.
+Reads stay with the connection that acknowledged the latest subscription request,
+including when it closes before iteration starts. Iteration yields its buffered events
+and raises its disconnect error. A successful subscription request
+on a new connection binds subsequent iterators to that connection's fresh queue.
+
 ## Markets
 
 Markets are addressed via {py:class}`tplus.model.asset_identifier.AssetIdentifier`.
@@ -60,7 +82,7 @@ Every order method that takes a price or quantity (`max_sellable_amount`,
 `book_quantity_decimals`.
 
 Any other type, `int` included, is refused. A `Decimal` that does not scale to a whole `u64`
-raises `OrderScaleError` before anything is signed or sent; nothing is rounded.
+raises `ScaleError` before anything is signed or sent; nothing is rounded.
 
 To send book units, build the request with
 `tplus.utils.limit_order.create_limit_order_ob_request_payload` and send it with
@@ -185,7 +207,7 @@ User-scoped state comes from the OMS `OrderBookClient`; public market data
 from tplus.client import MarketDataClient
 
 md = MarketDataClient("http://127.0.0.1:8011", default_user=user)   # market-data-service URL
-snapshot = await md.get_orderbook_snapshot(asset)
+snapshot = await md.get_orderbook_snapshot(asset, limit=50)
 klines = await md.get_klines(asset, limit=200)
 ticker = await md.get_ticker(asset)
 
@@ -196,6 +218,10 @@ inventory = await client.get_user_inventory()
 margin = await client.get_user_margin_info(include_positions=True)
 solvency = await client.get_user_solvency()
 ```
+
+For a local orderbook built from `stream_depth`, start buffering the stream before taking the
+full snapshot with `await md.get_orderbook_snapshot(asset, limit=-1)`. A later diff can expose a
+price outside the first 50 levels. See the [depth synchronization guide](https://docs.tplus.cx/guides/market-data-client#raw-depth-sync).
 
 `await md.get_user_trades()` returns the latest user-history rows using the MDS default page size.
 Use the existing optional `limit`, `page`, and filters for other reads:
@@ -260,8 +286,12 @@ for order in preview.orders:
 
 ## Sub-account transfers
 
+The amount is a `Decimal` in whole units, scaled to inventory units (`10**18`).
+
 ```{code-block} python
-await client.request_transfer(1, 2, asset, 1_000_000)
+from decimal import Decimal
+
+await client.request_transfer(1, 2, asset, Decimal("1.5"))
 ```
 
 When the destination is a new sub-account, `target_account_type` sets its kind:
@@ -270,7 +300,7 @@ When the destination is a new sub-account, `target_account_type` sets its kind:
 from tplus.model.transfer import isolated
 
 await client.request_transfer(
-    1, 3, asset, 1_000_000,
+    1, 3, asset, Decimal("1.5"),
     target_account_type=isolated(asset),
 )
 ```

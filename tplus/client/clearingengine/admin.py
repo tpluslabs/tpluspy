@@ -521,19 +521,6 @@ class AdminClient(BaseClearingEngineClient):
             json_data["block_number"] = block_number
         await self._post("admin/chain-event/settled", json_data=json_data)
 
-    async def set_avs_backstop_target(self, user: UserPublicKey | None):
-        """Configure the AVS backstop user, or clear it (disabling the
-        post-liquidation transfer) when ``user`` is ``None``.
-
-        Sub-accounts are allocated per transfer, so there is no index to set."""
-        await self._post(
-            "admin/avs-backstop-target/modify",
-            json_data={"user": user},
-        )
-
-    async def clear_avs_backstop_target(self):
-        await self.set_avs_backstop_target(None)
-
     async def reset_users(self):
         await self._post(
             "admin/users/reset",

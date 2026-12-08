@@ -81,6 +81,8 @@ class UserAccount(BaseModel):
     spot_token_balances: dict[str, Decimal | None]
     token_liabilities: dict[str, Decimal | None] | None = None
     spot_canonical_balances: Spot
+    # Per asset id, the part of the spot canonical balance over the collateral cap.
+    noncollateralized_balances: dict[str, Decimal | None] = Field(default_factory=dict)
     margin: Margin
     settlement_locks: list[SettlementLock] | None = None
     """Settlement locks in ascending order of chain id, then nonce; ``None`` for funding."""
@@ -122,6 +124,7 @@ def parse_user_inventory(data: dict) -> UserInventory:
             spot_token_balances=account_data["spot_token_balances"],
             token_liabilities=account_data.get("token_liabilities"),
             spot_canonical_balances=spot,
+            noncollateralized_balances=account_data.get("noncollateralized_balances") or {},
             margin=margin,
             settlement_locks=account_data.get("settlement_locks"),
         )

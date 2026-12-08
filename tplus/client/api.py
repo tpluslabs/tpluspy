@@ -29,15 +29,24 @@ class TplusApiClient(AuthenticatedClient):
 
     Pass ``use_ws_control=True`` to submit OMS order mutations over its persistent
     ``/control`` WebSocket. Closing the facade also closes that control connection
-    and the shared HTTP connection.
+    and the shared HTTP connection. Pass ``use_ws_stream=True`` to use the ``/stream``
+    WebSocket instead, which also carries the event channels subscribed with
+    ``oms.subscribe_stream``.
     """
 
     def __init__(
-        self, base_url: str = DEFAULT_BASE_URL, *, use_ws_control: bool = False, **kwargs
+        self,
+        base_url: str = DEFAULT_BASE_URL,
+        *,
+        use_ws_control: bool = False,
+        use_ws_stream: bool = False,
+        **kwargs,
     ) -> None:
         super().__init__(base_url, **kwargs)
         self._auth_service = OMS_SERVICE
-        self.oms = OrderBookClient.from_client(self, use_ws_control=use_ws_control)
+        self.oms = OrderBookClient.from_client(
+            self, use_ws_control=use_ws_control, use_ws_stream=use_ws_stream
+        )
         self.mds = MarketDataClient.from_client(
             self,
             auth=Auth(cache_dir=self._auth.cache_dir),

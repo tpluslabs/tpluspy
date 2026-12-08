@@ -1,3 +1,5 @@
+from decimal import Decimal
+
 import pytest
 
 from tplus.client.ordered_batch import (
@@ -12,10 +14,10 @@ from tplus.model.asset_identifier import USD
 from tplus.model.transfer import QueuedTransferAcceptance, TransferSubAccountResponse
 
 TRANSFER_NONCE = 21
-TRANSFER_AMOUNT = 5 * 10**18
+TRANSFER_AMOUNT = Decimal("5")
+UNSCALABLE_TRANSFER_AMOUNT = Decimal("1E-19")
 MATURES_AT_NS = 1_700_000_000_500_000_000
 REDEEMABLE_BALANCE = "7.5"
-REDEEMABLE_AMOUNT = 7_500_000_000_000_000_000
 NONCE_AHEAD_OF_CLOCK = 10**15
 
 
@@ -52,10 +54,15 @@ def request_transfer(client, mocker):
     )
 
 
+@pytest.fixture
+def user_client(build_client, user):
+    return build_client(default_user=user)
+
+
 @pytest.fixture(scope="session")
-def redeemable_balance() -> tuple[str, int]:
-    """A canonical balance as the OMS shows it, and the same balance in inventory units."""
-    return REDEEMABLE_BALANCE, REDEEMABLE_AMOUNT
+def redeemable_balance() -> str:
+    """A canonical balance as the OMS shows it."""
+    return REDEEMABLE_BALANCE
 
 
 @pytest.fixture(scope="session")
@@ -64,9 +71,13 @@ def matures_at_ns() -> int:
 
 
 @pytest.fixture(scope="session")
-def transfer_amount() -> int:
-    """An exact transfer amount in inventory units."""
+def transfer_amount() -> Decimal:
     return TRANSFER_AMOUNT
+
+
+@pytest.fixture(scope="session")
+def unscalable_transfer_amount() -> Decimal:
+    return UNSCALABLE_TRANSFER_AMOUNT
 
 
 @pytest.fixture(scope="session")
@@ -105,6 +116,30 @@ async def test_execute_ordered_batch_queued_transfer_is_queued(
     result = report.results[0]
     assert (result.outcome, result.matures_at_ns) == (ActionOutcome.QUEUED, matures_at_ns)
     assert (result.nonce, result.amount) == (transfer_nonce, transfer_amount)
+    assert request_transfer.call_args.args[3] == transfer_amount
+
+
+@pytest.mark.anyio
+async def test_execute_ordered_batch_unscalable_transfer_amount_is_not_sent(
+    user_client, trading_account, unscalable_transfer_amount, other_trading_account
+):
+    client, request = user_client
+    transfer = Transfer(
+        source_index=trading_account,
+        target_index=other_trading_account,
+        asset=USD,
+        amount=unscalable_transfer_amount,
+    )
+
+    report = await execute_ordered_batch(client, [transfer])
+
+    result = report.results[0]
+    assert (result.outcome, result.reason) == (
+        ActionOutcome.FAILED,
+        "could not prepare the step, nothing was sent: "
+        f"transfer_amount {unscalable_transfer_amount} is not a whole number at 18 decimals",
+    )
+    request.assert_not_awaited()
 
 
 @pytest.mark.anyio
@@ -168,9 +203,8 @@ async def test_execute_ordered_batch_full_balance_between_trading_accounts_skips
     redeemable_balance,
     other_trading_account,
 ):
-    shown_balance, _ = redeemable_balance
     get_user_inventory.return_value = build_inventory(
-        spot_canonical_balances={f"{USD}": shown_balance}
+        spot_canonical_balances={f"{USD}": redeemable_balance}
     )
     sweep = Transfer(
         source_index=trading_account,
@@ -197,7 +231,6 @@ async def test_execute_ordered_batch_full_balance_redeem_index(
     transfer_nonce,
     redeemable_balance,
 ):
-    shown_balance, swept_amount = redeemable_balance
     token = f"{usd_token_asset}"
     get_asset_config.return_value = {
         "10": {token: {"admission_cap": "1"}},
@@ -205,7 +238,7 @@ async def test_execute_ordered_batch_full_balance_redeem_index(
         "3": {token: {"admission_cap": "9"}},
     }
     get_user_inventory.return_value = build_inventory(
-        spot_canonical_balances={"10": "1", "2": shown_balance, "3": "1"}
+        spot_canonical_balances={"10": "1", "2": redeemable_balance, "3": "1"}
     )
     sweep = Transfer(
         source_index=trading_account,
@@ -217,6 +250,7 @@ async def test_execute_ordered_batch_full_balance_redeem_index(
 
     report = await execute_ordered_batch(client, [sweep])
 
+    swept_amount = Decimal(redeemable_balance)
     assert report.results[0].outcome == ActionOutcome.COMPLETED
     assert (report.results[0].amount, report.results[0].nonce) == (swept_amount, transfer_nonce)
     assert request_transfer.call_args.args[3] == swept_amount

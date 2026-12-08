@@ -106,6 +106,6 @@ async def test_public_websocket_decoders_expose_milliseconds(monkeypatch, channe
         assert frame.open_timestamp_ms == NOW // 1_000_000
         assert frame.close_timestamp_ms == NOW // 1_000_000
     else:
-        assert isinstance(frame, (Trade, Ticker))
+        assert isinstance(frame, Trade | Ticker)
         assert frame.timestamp_ms == NOW // 1_000_000
     await client.close()

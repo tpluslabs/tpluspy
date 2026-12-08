@@ -1,10 +1,8 @@
 from decimal import Decimal
 
 from tplus.constants import CLEARING_ENGINE_DECIMALS
-from tplus.exceptions import OrderScaleError
-from tplus.model.types import U64_MAX
-
-U64_MAX_DIGITS = len(f"{U64_MAX}")
+from tplus.exceptions import ScaleError
+from tplus.model.types import U64_MAX, U256_MAX
 
 
 def to_inventory_decimals(amount: int, decimals: int, rounding: str) -> int:
@@ -54,28 +52,48 @@ def convert_decimals(amount: int, from_decimals: int, to_decimals: int, rounding
 def to_book_units(value: object, decimals: int, field: str, raw_method: str = "send_order") -> int:
     """A ``Decimal`` in whole units times ``10**decimals``."""
     if not isinstance(value, Decimal):
-        raise OrderScaleError(
+        raise ScaleError(
             field,
             value,
             f"{field} must be a Decimal in whole units; "
             f"to send book units, build the request and pass it to {raw_method}",
         )
 
-    scaled = _scale_exactly(value, decimals)
+    return _scale_whole_units(value, decimals, field, U64_MAX)
+
+
+def to_inventory_units(value: object, field: str) -> int:
+    """A ``Decimal`` in whole units times ``10**18``."""
+    return _scale_whole_units(value, CLEARING_ENGINE_DECIMALS, field, U256_MAX)
+
+
+def from_inventory_units(amount: int) -> Decimal:
+    """An amount in inventory units as a ``Decimal`` in whole units."""
+    return Decimal(f"{amount}E-{CLEARING_ENGINE_DECIMALS}")
+
+
+def _scale_whole_units(value: object, decimals: int, field: str, max_units: int) -> int:
+    """A ``Decimal`` in whole units times ``10**decimals``, refused unless whole and in range."""
+    if not isinstance(value, Decimal):
+        raise ScaleError(field, value, f"{field} must be a Decimal in whole units")
+
+    scaled = _scale_exactly(value, decimals, max_units)
     if scaled is None:
-        raise OrderScaleError(
-            field, value, f"{field} {value} is not a whole number at {decimals} book decimals"
+        raise ScaleError(
+            field, value, f"{field} {value} is not a whole number at {decimals} decimals"
         )
 
-    if not 0 <= scaled <= U64_MAX:
-        raise OrderScaleError(
-            field, value, f"{field} {value} does not fit u64 at {decimals} book decimals"
+    if not 0 <= scaled <= max_units:
+        raise ScaleError(
+            field,
+            value,
+            f"{field} {value} does not fit u{max_units.bit_length()} at {decimals} decimals",
         )
 
     return scaled
 
 
-def _scale_exactly(value: Decimal, decimals: int) -> int | None:
+def _scale_exactly(value: Decimal, decimals: int, max_units: int) -> int | None:
     """``value * 10**decimals`` in integer arithmetic, or ``None`` when it is not a whole number."""
     sign, digits, exponent = value.as_tuple()
     if not isinstance(exponent, int):
@@ -90,8 +108,8 @@ def _scale_exactly(value: Decimal, decimals: int) -> int | None:
         return mantissa
 
     if shift > 0:
-        # Capped: any nonzero mantissa past this shift is already out of u64 range.
-        return mantissa * 10 ** min(shift, U64_MAX_DIGITS)
+        # Capped: any nonzero mantissa past this shift is already out of range.
+        return mantissa * 10 ** min(shift, len(f"{max_units}"))
 
     if -shift > len(digits):
         return None

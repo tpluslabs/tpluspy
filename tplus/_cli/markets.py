@@ -10,7 +10,6 @@ from tplus._cli._context import (
     pass_cli_context,
     tplus_account_option,
 )
-from tplus.asset_metadata import asset_metadata_dict
 from tplus.cli_tools import (
     echo_with_pager,
     ignore_ssl_option,
@@ -97,13 +96,13 @@ def _list(
     records = []
     for market in markets:
         fee_schedule = market.fee_schedule
-        asset_metadata = asset_metadata_dict(str(market.asset_id)) or {}
+        asset = market.asset
         records.append(
             {
                 "asset_id": str(market.asset_id),
-                "symbol": asset_metadata.get("symbol"),
-                "asset_class": asset_metadata.get("asset_class"),
-                "representations": asset_metadata.get("representations"),
+                "symbol": asset.symbol,
+                "asset_class": asset.asset_class,
+                "representations": asset.representations,
                 "price_decimals": market.book_price_decimals,
                 "quantity_decimals": market.book_quantity_decimals,
                 "max_leverage": market.max_leverage,
@@ -172,13 +171,20 @@ def _symbol_map(cli_ctx: CLIContext, output_format: str, no_pager: bool):
 @market_data_url_option()
 @ignore_ssl_option()
 @click.argument("asset_id")
+@click.option(
+    "--limit",
+    type=int,
+    default=50,
+    show_default=True,
+    help="Levels per side; -1 for the full book.",
+)
 @pass_cli_context
-def _depth(cli_ctx: CLIContext, asset_id: str):
+def _depth(cli_ctx: CLIContext, asset_id: str, limit: int):
     """Get the order book snapshot for ASSET_ID."""
     from tplus.model.asset_identifier import AssetIdentifier
 
     client = cli_ctx.market_data_client()
-    snapshot = asyncio.run(client.get_orderbook_snapshot(AssetIdentifier(asset_id)))
+    snapshot = asyncio.run(client.get_orderbook_snapshot(AssetIdentifier(asset_id), limit=limit))
     click.echo(snapshot.model_dump_json(indent=2))
 
 

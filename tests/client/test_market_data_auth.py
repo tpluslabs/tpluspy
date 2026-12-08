@@ -16,6 +16,19 @@ def test_market_data_client_is_authenticated():
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("limit", [None, 0, 20, -1])
+async def test_orderbook_snapshot_forwards_depth_limit(monkeypatch, limit):
+    client = MarketDataClient(base_url="http://127.0.0.1:8011")
+    get = AsyncMock(return_value={"asks": [], "bids": [], "sequence_number": 7})
+    monkeypatch.setattr(client, "_get", get)
+    snapshot = await client.get_orderbook_snapshot(AssetIdentifier("1"), limit=limit)
+    get.assert_awaited_once_with(
+        "/marketdepth/1", params=None if limit is None else {"limit": limit}, requires_auth=False
+    )
+    assert snapshot.sequence_number == 7
+
+
+@pytest.mark.anyio
 async def test_user_trades_requires_mds_auth(monkeypatch: pytest.MonkeyPatch):
     client = MarketDataClient(base_url="http://127.0.0.1:8011")
     captured: dict[str, Any] = {}

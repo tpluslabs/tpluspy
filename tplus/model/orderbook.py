@@ -4,11 +4,14 @@ from typing import Any, Literal
 from pydantic import BaseModel
 
 from tplus.model.asset_identifier import AssetIdentifier
+from tplus.model.ticker import BookLevel
 
 
 class OrderBook(BaseModel):
-    asks: list[list[float]] = []  # List of [price, quantity]
-    bids: list[list[float]] = []  # List of [price, quantity]
+    # [price, quantity] pairs, decimal-exact as the service sends them: two adjacent prices
+    # that a float would merge stay apart.
+    asks: list[list[Decimal]] = []
+    bids: list[list[Decimal]] = []
     sequence_number: int = 0
     # The depth may not reflect the book, until a snapshot or diff comes without the flag.
     stale: bool = False
@@ -16,14 +19,25 @@ class OrderBook(BaseModel):
 
 # Model for WebSocket Depth Stream Diff updates
 class OrderBookDiff(BaseModel):
-    bids: list[list[float]]
-    asks: list[list[float]]
+    # [price, quantity] pairs, decimal-exact; a zero quantity removes the level at that price.
+    bids: list[list[Decimal]]
+    asks: list[list[Decimal]]
     sequence_number: int
     # The book was replaced: drop every level held and fetch the book again.
     reset: bool = False
     # The depth this diff builds may not reflect the book, until a diff comes without the flag:
     # an ordinary one after the orderbook's next full book, or a reset.
     stale: bool = False
+
+
+class DepthTop(BaseModel):
+    """Best bid and ask of a depth the market data service holds, from a top-of-book stream."""
+
+    asset_id: AssetIdentifier
+    best_bid: BookLevel | None = None
+    best_ask: BookLevel | None = None
+    timestamp_ns: int
+    timestamp_ms: int
 
 
 # Model for individual Price Level Updates (Potentially for a different stream?)

@@ -31,31 +31,27 @@ This section is what Claude should reach for when a user is **using** `tpluspy` 
 
 ## First time here? Run the onboarding skill
 
-If a user has just cloned this repo and wants to get started — connect their
-wallet/EVM key to T+, find out whether they already have a T+ account and see
-what's in it, or create a new frontend-compatible account — use the onboarding
-skill: [`.claude/skills/onboard/SKILL.md`](.claude/skills/onboard/SKILL.md).
+Use [`.claude/skills/onboard/SKILL.md`](.claude/skills/onboard/SKILL.md) for
+account setup and the path to a validated quote. Claude Code exposes `/onboard`;
 Codex CLI discovers the same skill through
-[`.agents/skills/onboard`](.agents/skills/onboard); run `/skills` and choose
-`onboard`, or type `$onboard onboard me to T+`.
+[`.agents/skills/onboard`](.agents/skills/onboard), via `/skills` or
+`$onboard onboard me to Tplus`.
 
-It derives the user's T+ identity from the EVM key in `TPLUS_PRIVATE_KEY` (the
-same derivation the T+ frontend does on wallet login), looks it up via
-`POST /multisig/signers`, dumps the account state if it exists, and otherwise
-generates account-creation scripts.
+The helper resolves an EVM wallet's current or legacy account through
+`resolve_evm_user`, or loads a saved Ed25519 account with `--tplus-account ALIAS`.
+It distinguishes failed lookup from a confirmed new account, inspects OMS state
+and MDS trade history, and guides a previewed first deposit when needed. Follow
+the skill through Funding account transfer, signer setup, readiness, trade
+simulation and the user's agreed quote/cancel drill; preserve the selected User ID.
 
-The flow reads two values from `.env`: `TPLUS_PRIVATE_KEY` (your EVM key) and
-`TPLUS_API_BASE_URL` — the T+ OMS base URL. **Production is
-`https://oms.tplus.cx`.** This is the *sole* T+ URL; every other T+ service URL
-derives from it by host substitution (e.g. market data at `https://mds.tplus.cx`),
-so don't introduce per-service base-URL vars.
-
-After onboarding, the agent-facing primer at
-[`.claude/skills/onboard/reference/tpluspy-primer.md`](.claude/skills/onboard/reference/tpluspy-primer.md)
-is the jumping-off point for building scripts against the account. (The onboarding
-key derivation uses `eth_account` personal-sign **only** to reproduce the
-frontend's login signature — it is not a T+ request-signing path; see "Signing
-model" below.)
+The scripts read `.env` themselves. `TPLUS_API_BASE_URL` selects the deployment;
+wallet mode also needs `TPLUS_PRIVATE_KEY`. A separate MDS host can be supplied
+with `--market-data-base-url` or `TPLUS_MARKET_DATA_BASE_URL`; `--gateway` selects
+a single origin fronting OMS and MDS with their separate authentication paths.
+Never read or print the user's secrets. The
+[primer](.claude/skills/onboard/reference/tpluspy-primer.md) supplies current SDK
+recipes; use its wallet-backed signing path instead of assuming every account
+has a locally derivable master key.
 
 ## Where the canonical docs live
 
@@ -131,7 +127,7 @@ async with OrderBookClient(base_url="http://127.0.0.1:8000", default_user=user) 
 | My margin breakdown           | `await client.get_user_margin_info(include_positions=True)`                                                    |
 | My solvency                   | `await client.get_user_solvency()`                                                                             |
 | Preview "close all positions" | `await client.get_close_all_positions_preview(sub_account_index=1)`                                            |
-| Transfer between sub-accounts | `await client.request_transfer(source, target, asset, amount, target_account_type)`; kind builders (`isolated`, `cross_margin`) live in `tplus.model.transfer`; account zero is funding. |
+| Transfer between sub-accounts | `await client.request_transfer(source, target, asset, amount, target_account_type)` with `amount` a `Decimal` in whole units; kind builders (`isolated`, `cross_margin`) live in `tplus.model.transfer`; account zero is funding. |
 | Run steps in order, each after the last completed | `await execute_ordered_batch(client, actions)` (`tplus.client.ordered_batch`; per-action `allow_failure`, default `False`, or `allow_all_failures`/`allow_no_failures`; client side, not atomic; CLI `tplus batch run`) |
 | Stream order events           | `async for ev in client.stream_orders(): ...`                                                                  |
 | Stream my positions           | `async for update in client.stream_user_positions(): ...`                                                      |

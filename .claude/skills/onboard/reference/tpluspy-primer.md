@@ -1,187 +1,243 @@
 # tpluspy primer — building scripts after onboarding
 
-You (the agent) just onboarded a user. This is the jumping-off point for writing
-tpluspy scripts against **their** account. It is a condensed map; the canonical,
-always-current reference is `docs/userguides/` in this repo — link the user there
-rather than reconstructing behaviour from memory.
+Condensed, source-verified recipes for writing `tpluspy` scripts after onboarding. For deeper reference, see `docs/userguides/` (`quickstart.md`, `users.md`, `orders.md`, `asset-identifiers.md`, `clearing-engine.md`, `withdrawals.md`, `contracts.md`, `exceptions.md`).
 
-## The identity
+## 1. Identity — preserve the selected account
 
-The user's account is derived from the EVM key in **`TPLUS_PRIVATE_KEY`** (the
-single source of truth). The T+ account id is the derived Ed25519 public key.
-Re-derive the authenticated `User` at the start of every script — do not persist
-the Ed25519 private key:
+These are fragments to compose inside an async function. Pick only the identity and endpoint path matching the account you onboarded; keep secrets inside the script. A saved Ed25519 identity needs neither the wallet-loading lines nor the optional `eth_account` import.
 
 ```python
-import hashlib, os
+import os
+import sys
+from pathlib import Path
 from eth_account import Account
-from eth_account.messages import encode_defunct
-from tplus.utils.user import User
+from tplus.client import OrderBookClient
+from tplus.utils.user import DelegatedUser, User, load_user
 
-MASTER_KEY_MESSAGE = (
-    "tplus-core: authorize account\n\n"
-    "This signature derives your wallet signer key and will never be broadcast to the blockchain."
-)
+# Resolve this path from the loaded skill when running outside the checkout root.
+sys.path.insert(0, str(Path(".agents/skills/onboard/scripts").resolve()))
+from onboard import load_env_file
 
+settings = {**load_env_file(Path(".env")), **{k: v for k, v in os.environ.items() if v}}
+OMS_URL = settings["TPLUS_API_BASE_URL"]
 
-def load_user() -> User:
-    evm_pk = os.environ["TPLUS_PRIVATE_KEY"]
-    if not evm_pk.startswith("0x"):
-        evm_pk = "0x" + evm_pk
-    sig = Account.sign_message(encode_defunct(text=MASTER_KEY_MESSAGE), evm_pk).signature
-    ed25519_seed = hashlib.sha512(bytes(sig)).digest()[:32]
-    return User(private_key="0x" + ed25519_seed.hex())  # .public_key == account id
+# Path A: EVM wallet in TPLUS_PRIVATE_KEY (resolves Terminal accounts AND derived accounts)
+evm_pk = settings["TPLUS_PRIVATE_KEY"].strip()
+wallet = Account.from_key(evm_pk if evm_pk.startswith("0x") else "0x" + evm_pk)
+
+async with OrderBookClient(OMS_URL) as lookup:
+    # Pass account_public_key="<64-hex>" only if the wallet controls multiple accounts.
+    user = await lookup.resolve_evm_user(wallet)
+
+# Path B: Local encrypted Ed25519 keyfile under ~/.tplus/users/
+# user = load_user("maker")
+
+# Path C: Low-capped Ed25519 bot signer for production hosts (keeps master/EVM key offline)
+# bot_signer = load_user("bot-signer")   # registered once via add_multisig_signer(..., max_multisig_permission_level="low")
+# user = DelegatedUser(account_public_key="<64-hex-account-id>", signer=bot_signer)
 ```
 
-> The `eth_account` call above only reproduces the frontend's wallet-login
-> signature **to derive the key**. It is never a T+ request signature. T+
-> requests are signed with Ed25519 over compact JSON by `User.sign()` — see the
-> "Signing model" section of `claude.md`. Never route T+ requests through
-> `eth_account`.
+- `resolve_evm_user(wallet)` checks the wallet's own compressed secp256k1 key first (current Terminal accounts -> returns `EvmDelegatedUser`), then the legacy derived signer key, and returns the derived Ed25519 master `User` when it owns the account.
+- Never pass an EVM private key to `User(private_key=...)` — `User` interprets that argument as a raw Ed25519 seed and produces a different user ID.
+- Never print, echo, or commit `TPLUS_PRIVATE_KEY`, Ed25519 private keys, or `TPLUS_PASSWORD`.
 
-## The clients
+## 2. Clients — OMS, MDS, and single-origin API gateway
 
 ```python
-from tplus.client import OrderBookClient, MarketDataClient, ClearingEngineClient
+from tplus.client import MarketDataClient, OrderBookClient, TplusApiClient
+from tplus._cli._context import _derive_market_data_base_url
 
-BASE_URL = os.environ["TPLUS_API_BASE_URL"]  # the sole T+ URL; others derive from it
-HEADERS = {
-    "Accept": "application/json",
-    "Content-Type": "application/json",
-    "User-Agent": "Mozilla/5.0",
-}
+OMS_URL = settings["TPLUS_API_BASE_URL"]
+MDS_URL = settings.get("TPLUS_MARKET_DATA_BASE_URL") or _derive_market_data_base_url(OMS_URL)
 
-async with OrderBookClient(base_url=BASE_URL, default_user=load_user(), headers=HEADERS) as client:
-    inv = await client.get_user_inventory()
+# Separate OMS and MDS origins (default public deployment):
+async with (
+    OrderBookClient(OMS_URL, default_user=user) as oms,
+    MarketDataClient(MDS_URL, default_user=user) as mds,
+):
+    inventory = await oms.get_user_inventory()
+    trades_page = await mds.get_user_trades(limit=20)
+
+# Single-origin API gateway fronting both OMS and MDS:
+async with TplusApiClient(OMS_URL, default_user=user, use_ws_control=True) as api:
+    inventory = await api.oms.get_user_inventory()
+    trades_page = await api.mds.get_user_trades(limit=20)
 ```
 
-- **`OrderBookClient(base_url=…, default_user=…)`** — OMS/orderbook: orders,
-  user trades/inventory/positions/margin/solvency, `/market` + `/markets`,
-  multisig config, sub-account transfers, and streams. Pass `default_user` (not
-  `user`) to the constructor. Per-call `user=` overrides it. Async; use
-  `async with` (or call `await client.close()`).
-- **`MarketDataClient(base_url=…)`** — public market data (klines, depth, public
-  trades, tickers + WS streams). No auth.
-- **`ClearingEngineClient(user=…, base_url=…)`** — deposits, withdrawals,
-  settlements, vaults, asset registry, decimals. Sub-APIs are cached properties
-  (`client.vaults`, `client.assets`, `client.decimals`, …). On-chain pieces need
-  `pip install "tpluspy[evm]"`.
+- The MDS default matches `onboard.py`: replace the `oms.`/`oms-` host prefix with `mds.`/`mds-`. For any other separate MDS host, set `TPLUS_MARKET_DATA_BASE_URL` explicitly. The gateway path needs only `OMS_URL`.
+- **`OrderBookClient(base_url, default_user=..., use_ws_control=False)`**: OMS API — orders, inventory, positions, solvency, margin, trade simulation, markets, transfers, account multisig, and `/orders` + `/trades/user/events/{user_id}` + `/account/events/{user_id}` streams. Pass `use_ws_control=True` to submit order mutations over `/control`.
+- **`MarketDataClient(base_url, default_user=...)`**: MDS API — public depth, klines, tickers, public trades, and authenticated user trade history (`get_user_trades`, `get_user_trades_for_asset`).
+- **`TplusApiClient(base_url, default_user=..., use_ws_control=False)`**: single-origin gateway exposing `.oms` and `.mds` with independent bearer tokens.
+- **`ClearingEngineClient(base_url, default_user=...)`**: direct CE admin/deposit/withdrawal/settlement APIs (onchain helpers need `pip install "tpluspy[evm]"`).
 
-## Use the `tplus` CLI (often faster than writing a script)
+## 3. `tplus` CLI cheatsheet (local or derived Ed25519 accounts only)
 
-tpluspy ships a `tplus` CLI. Two gotchas: the `tplus` command only exists after
-`pip install -e .` in the package (no install? use `python -m tplus._cli ...`); and
-it authenticates from its own local **keystore** (not the EVM key). It honors
-`TPLUS_API_BASE_URL` as the single URL (orderbook = that host; market-data derived
-by swapping `oms`->`mds`); set a per-service var only to override.
+The `tplus` command is installed in the workspace's virtual environment by the client setup (fallback: `python -m tplus._cli ...`). It reads local encrypted Ed25519 keyfiles only — it **cannot** represent an `EvmDelegatedUser` (Terminal wallet account). It does **not** load `.env`; export only non-secret variables (never `source .env`):
 
 ```bash
-export TPLUS_API_BASE_URL=https://oms.tplus.cx   # the only URL the CLI needs
-# override only if a service is elsewhere: TPLUS_ORDERBOOK_BASE_URL / TPLUS_MARKET_DATA_BASE_URL
-
-# Import the onboarded identity into the CLI keystore (encrypted; key never printed):
-python .agents/skills/onboard/scripts/onboard.py --register-cli-account   # keystore account 'onboard'
-export TPLUS_ACCOUNT=onboard                                # (or pass --tplus-account onboard)
-export TPLUS_PASSWORD=...        # optional: skip the interactive keystore-password prompt
+export TPLUS_API_BASE_URL=https://oms.tplus.cx   # OMS URL; MDS derives oms->mds (override: TPLUS_MARKET_DATA_BASE_URL)
+export TPLUS_ACCOUNT=onboard                     # or pass --tplus-account onboard AFTER the subcommand
+tplus accounts show onboard                      # confirm public user ID
 ```
 
-Explore the protocol — **no account needed**:
+- **No local account needed:**
+  - `tplus env --output-format json`
+  - `tplus params list --output-format json --no-pager` *(add `--oms` if `tpluspy[evm-ape]` is installed)*
+  - `tplus assets list --output-format json --no-pager` *(add `--oms` if `tpluspy[evm-ape]` is installed)*
+  - `tplus markets depth <asset_id>` / `tplus markets klines <asset_id>` / `tplus stream depth <asset_id>`
+- **With a local account (`TPLUS_ACCOUNT` or `--tplus-account ALIAS` after the leaf command):**
+  - `tplus markets list --output-format json --no-pager` / `tplus markets symbol-map`
+  - `tplus balance` *(pass `--tplus-account onboard` after `balance`, not before)*
+  - `tplus orders transfer --source 0 --target 1 --asset "$TOKEN" --amount 10` *(whole-unit decimal)*
+  - `tplus orders list --output-format json --no-pager` / `tplus orders cancel <order_id> --asset <asset_id>`
+  - `tplus trades list --output-format json --no-pager` *(queries MDS; no `--limit` flag)*
+  - `tplus stream orders` / `tplus stream user-trades`
+  - `tplus batch validate <file.json>` / `tplus batch run <file.json>` *(needed for `post_only` or margin `is_spot: false` orders; `tplus orders place` only submits spot GTC/market orders on account 1)*
 
-```bash
-tplus params list                 # risk parameters (anonymous, orderbook URL)
-tplus markets depth <asset_id>    # order-book snapshot     (market-data URL)
-tplus markets klines <asset_id>   # candles                 (market-data URL)
-tplus stream depth <asset_id>     # live depth stream       (market-data URL)
-tplus env                         # what env vars the CLI sees
-tplus --help                      # full command tree (markets/orders/trades/accounts/vaults/...)
-```
+CLI gaps: no `positions` command, no trade-simulation command, and no account multisig commands — use `tpluspy` below.
 
-Operate as your account (needs `TPLUS_ACCOUNT` + `TPLUS_API_BASE_URL`):
-
-```bash
-tplus markets list                # books, decimals, max leverage, fees
-tplus balance                     # your inventory
-tplus orders list                 # your orders
-tplus orders place --help         # place an order (inspect args first; --side is buy/sell)
-tplus orders cancel <order_id> --asset <asset_id>
-tplus trades list                 # your fills (no --limit; cap via the SDK)
-tplus stream user-trades          # live fills stream
-tplus accounts list               # local keystore accounts
-```
-
-CLI caveats: `--side` is lowercase (`buy`/`sell`) while the SDK uses `"Buy"`/`"Sell"`;
-`tplus trades list` has no `--limit` (use `get_user_trades(limit=…)`); there is **no**
-`tplus positions` command — positions are SDK-only (`get_user_positions()`) or in
-`onboard.py`'s JSON dump. To find an `asset_id` for any command, run `tplus markets
-list` — it includes display symbols from `tplus.asset_metadata` where known, and
-the `200` in examples is only a placeholder.
-
-Prefer scripts for anything multi-step or programmatic — re-derive the `User` from
-`TPLUS_PRIVATE_KEY` (below) and you skip the keystore entirely.
-
-## Common task → call (verified against source)
+## 4. Verified task → SDK call table
 
 | Task | Call |
 | --- | --- |
-| My inventory | `await client.get_user_inventory()` |
-| My margin (with positions) | `await client.get_user_margin_info(include_positions=True)` |
-| My solvency | `await client.get_user_solvency()` |
-| My positions | `await client.get_user_positions()` |
-| All my orders | `orders, raw = await client.get_user_orders()` |
-| Open orders for a book | `await client.get_open_orders_for_book(asset_id)` |
-| My trades | `await client.get_user_trades(limit=50)` |
-| My multisig signers | `await client.get_multisig_config()` |
-| Get a market | `await client.get_market(AssetIdentifier(200))` |
-| Place a limit order | `await client.create_limit_order(quantity=…, price=…, side="Buy", time_in_force=GTC(), asset_id=…)` |
-| Place a market order | `await client.create_market_order(side="Buy", base_quantity=…, asset_id=…)` |
-| Cancel / replace | `await client.cancel_order(order_id, asset_id)` / `await client.replace_order(...)` |
-| Transfer between sub-accounts | `await client.request_transfer(source, target, asset, amount, target_account_type)`; kind builders (`isolated`, `cross_margin`) live in `tplus.model.transfer`; account zero is funding. |
-| Stream my trade events | `async for ev in client.stream_user_trade_events(): ...` |
+| Resolve EVM wallet account | `user = await oms.resolve_evm_user(wallet, account_public_key=None)` |
+| Inventory & `is_mm` | `await oms.get_user_inventory()` |
+| Margin breakdown (with positions) | `await oms.get_user_margin_info(sub_account=1, include_positions=True)` |
+| Solvency | `await oms.get_user_solvency()` |
+| Positions (paginated) | `page = await oms.get_user_positions_page(limit=1000)` (`page.positions`, `page.next_page`) |
+| Open orders (all books) | `orders, raw = await oms.get_user_orders(page=0, limit=1000, open_only=True)` |
+| Open orders (one book) | `await oms.get_user_orders_for_book(asset, page=0, limit=1000, open_only=True)` |
+| Recent trade history (**MDS**) | `page = await mds.get_user_trades(limit=50)` (`page.trades`, `page.next_page`) |
+| Markets (paginated) | `page = await oms.get_markets(page=0, limit=1000)` (`page.markets`, `page.next_page`) |
+| Single market metadata | `await oms.get_market(asset)` |
+| Orderbook snapshot (**MDS**) | `await mds.get_orderbook_snapshot(asset, limit=-1)` (`-1` for full book) |
+| Account multisig config | `await oms.get_multisig_config()` |
+| Add `low`-capped bot signer | `await oms.add_multisig_signer(bot_signer, weight=1, max_multisig_permission_level="low")` |
+| Funding account transfer (`0 -> 1`) | `await oms.request_transfer(source_index=0, target_index=1, transfer_asset=AssetIdentifier(token), transfer_amount=Decimal("10"))` |
+| Non-mutating trade simulation | `await oms.init_trade_simulation(sub_account=1, asset_id=asset, is_buy=True, size="0.01", limit_price="...", trade_type="margin")` |
+| Place margin post-only limit order | `await oms.create_limit_order(asset_id=asset, side="Buy", price=Decimal("..."), quantity=Decimal("..."), time_in_force=GTC(post_only=True), target=TradeTarget.margin_account_margin_trade(), order_id=generate_order_id())` |
+| Cancel / replace / amend | `await oms.cancel_order(order_id, asset)` / `await oms.replace_order(...)` / `await oms.amend_order(...)` |
+| Stream order / fill events | `oms.stream_orders()` / `oms.stream_user_trade_events()` (`Confirmed` → `Finalized` / `Rollbacked`) |
 
-## A first order, end to end
+## 5. DMM-equivalent recipes (current `tpluspy` APIs)
 
-Quantities and prices are **`Decimal` in whole units**; the client scales them by the
-market's decimals. Find a real `asset_id` with `tplus markets list`, then:
+### A. Add a `low`-capped bot signer (explicit human approval)
+
+```python
+from tplus.utils.user import DelegatedUser, UserManager
+
+bot_signer = UserManager().generate("bot-signer")  # run interactively; stores encrypted keyfile
+# Read the account's thresholds and obtain authorization for this weight first.
+low_weight = (await oms.get_multisig_config())["thresholds"]["low"]
+await oms.add_multisig_signer(bot_signer, weight=low_weight, max_multisig_permission_level="low")
+bot_user = DelegatedUser(user.public_key, bot_signer)
+```
+
+### B. Funding account transfer `0 -> 1` (live mutation; whole-unit `Decimal`)
 
 ```python
 from decimal import Decimal
-
 from tplus.model.asset_identifier import AssetIdentifier
-from tplus.model.limit_order import GTC
 
-asset = AssetIdentifier("<id from `tplus markets list`>")
-await client.get_market(asset)  # inspect book_price_decimals / book_quantity_decimals
-resp = await client.create_limit_order(
-    quantity=Decimal("1"),
-    price=Decimal("1"),
-    side="Buy",
-    time_in_force=GTC(post_only=True),
-    asset_id=asset,
+# Copy exact "<32-byte-hex>@<9-byte-hex>" token ID from GET /registry/assets or inventory["accounts"]["0"]["spot_token_balances"].
+# Omit target_account_type for existing trading account 1 (created automatically on first deposit).
+result = await oms.request_transfer(
+    source_index=0,
+    target_index=1,
+    transfer_asset=AssetIdentifier(token_id),
+    transfer_amount=Decimal("10"),
 )
-await client.cancel_order(resp.order_id, asset)
 ```
 
-## Things that bite
+### C. Read-only readiness check & non-mutating trade simulation
 
-- **Asset identifiers are not tickers.** `AssetIdentifier("BTC-PERP")` is invalid.
-  Use a registry index (`AssetIdentifier(200)`) or `address@chain_id` with the
-  T+ 9-byte chain id (use `AssetAddress.from_evm_address(...)` / `ChainID.evm(...)`).
-  For display names only, `tplus.asset_metadata` contains a local risk-params
-  snapshot for canonical production indexes and known `address@chain` aliases.
-  Read `docs/userguides/asset-identifiers.md`.
-- **Order quantities & prices are `Decimal` in whole units.** An `int` raises
-  `OrderScaleError`; to send book units, build the request and use `send_order`.
-- **Time-in-force:** `from tplus.model.limit_order import GTC, GTD, IOC`.
-- **Errors:** catch the specific class from `tplus` (`AuthError`, `NotFoundError`,
-  `OmsError`, `OrderRejected`, `RateLimitError`, `ServerError`). Many reads return
-  empty results for an unknown user rather than raising.
-- **Secrets:** `TPLUS_PRIVATE_KEY` stays in `.env` (gitignored). Never print it,
-  never commit it, never echo derived private keys. Public keys are fine.
+```python
+import time
+import httpx
+from tplus.model.asset_identifier import AssetIdentifier
 
-## Where to go next
+asset = AssetIdentifier(2)  # choose an active native market from await oms.get_markets()
 
-- Runnable recipes: `examples/rest_usage.py`, `examples/websocket_usage.py`,
-  `examples/deposit.py`, `examples/settlement.py`.
-- User guides: `docs/userguides/` (quickstart, users, orders, asset-identifiers,
-  clearing-engine, withdrawals, contracts, exceptions).
-- Full agent guide for this package: `claude.md`.
+async with httpx.AsyncClient(base_url=OMS_URL) as pub:
+    server_ns = int((await pub.get("/time")).raise_for_status().json()["server_time_ns"])
+    skew_ms = (time.time_ns() - server_ns) / 1_000_000
+    assert abs(skew_ms) < 1000, f"clock skew too large: {skew_ms:.1f} ms"
+    ready = (await pub.get(f"/market/{asset}/ready")).raise_for_status().json()
+    assert ready.get("ready") is True, f"market not ready: {ready}"
+
+market = await oms.get_market(asset)
+depth = await mds.get_orderbook_snapshot(asset)
+assert depth.bids and not depth.stale, "depth missing or stale"
+
+margin = await oms.get_user_margin_info(sub_account=1, include_positions=True)
+acct1 = margin.accounts[1]
+assert acct1.above_im_requirement and not acct1.margin_calls
+
+sim = await oms.init_trade_simulation(
+    sub_account=1,
+    asset_id=asset,
+    is_buy=True,
+    size="0.01",
+    limit_price=str(depth.bids[0][0]),
+    trade_type="margin",
+)
+assert sim.trade_accepted, f"simulation rejected: {sim}"
+```
+
+### D. Passive post-only margin quote & terminal cancel proof (live mutation)
+
+```python
+import asyncio
+from decimal import Decimal
+from tplus.client import OrderBookClient
+from tplus.model.limit_order import GTC
+from tplus.model.order import TradeTarget
+from tplus.model.order_id import generate_order_id
+
+TERMINAL = {"Cancelled", "Closed", "Completed"}
+order_id = generate_order_id()  # fresh <= 24-byte ID; persist before sending
+
+async with OrderBookClient(OMS_URL, default_user=user, use_ws_control=True) as oms:
+    # Choose passive_price well below best bid and passive_price * qty >= 5 quote units.
+    created = await oms.create_limit_order(
+        asset_id=asset,
+        side="Buy",
+        price=Decimal(passive_price),
+        quantity=Decimal(test_qty),
+        time_in_force=GTC(post_only=True),
+        target=TradeTarget.margin_account_margin_trade(),
+        order_id=order_id,
+    )
+    assert created.status == "Received", f"rejected: {created}"
+
+    live = await oms.get_order(order_id)
+    print("Quote read-back:", live.order_id, live.tplus_order_id, live.status)
+    await oms.cancel_order(order_id, asset)
+    for _ in range(20):
+        state = await oms.get_order(order_id)
+        if state.status in TERMINAL or state.removal_reason is not None:
+            break
+        await asyncio.sleep(0.25)
+    else:
+        raise RuntimeError(f"{order_id} did not reach terminal state")
+
+    # Confirm absence across all open-order pages
+    page = 0
+    while True:
+        batch = await oms.get_user_orders_for_book(asset, page=page, limit=1000, open_only=True)
+        assert all(o.order_id != order_id for o in batch)
+        if len(batch) < 1000:
+            break
+        page += 1
+```
+
+If submission or cancellation times out, the outcome is unknown. Reconcile the persisted client order ID with `get_order` and the lookup APIs before retrying; never assume a timeout means no order was admitted. Resume cancellation and terminal/open-order verification for any admitted order. Use the same approved parameters for simulation and the live drill.
+
+## 6. Things that bite
+
+- **Asset identifiers are not tickers:** Use a registry index (`AssetIdentifier(2)`) or `<32-byte-hex>@<9-byte-chain-hex>` built with `AssetAddress.from_evm_address("0x...", chain_id=42161)` / `ChainID.evm(42161)`. A market's symbol is in its `asset` field (`tplus markets symbol-map`).
+- **Whole-unit `Decimal` everywhere in current `tpluspy`:** Order prices, order quantities, and `request_transfer(..., transfer_amount=...)` all require `Decimal` whole units (`ScaleError` on `int`). Onchain `DepositVault.deposit` uses token chain decimals; raw REST transfers use 18-decimal integer strings.
+- **`TradeTarget` defaults to spot (`is_spot=True`):** Pass `TradeTarget.margin_account_margin_trade()` explicitly for margin orders.
+- **Order IDs & resting minimum:** Client order IDs are capped at 24 UTF-8 bytes (`generate_order_id()`) and retained for 420 s; resting `GTC`/`GTD` orders require `price * quantity >= 5` quote units.
+- **Fill finality:** `status == "Received"` is orderbook admission only. Watch `oms.stream_user_trade_events()` for `Confirmed` → `Finalized` (or `Rollbacked`).
+- **Errors:** Structured API refusals raise subclasses of `tplus.exceptions.OmsError` (`AuthError`, `NotFoundError`, `OrderRejected`, `RateLimitError`, `ServerError`), which also inherit from `httpx.HTTPStatusError`.

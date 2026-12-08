@@ -1,4 +1,5 @@
 import json
+from decimal import Decimal
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -111,10 +112,12 @@ async def test_token_liability_repayment_posts_signed_payload_and_returns_ce_amo
     client = OrderBookClient(default_user=user)
     reply = {"success": True, "repaid": "12", "remaining_liability": "3"}
     with patch.object(client, "_post", new_callable=AsyncMock, return_value=reply) as post:
-        assert await client.request_token_liability_repayment(0, "token", 12, nonce=42) == reply
+        actual = await client.request_token_liability_repayment(0, "token", Decimal(12), nonce=42)
+        assert actual == reply
     args = post.call_args
     assert args.args == ("/account/transfer/token-liability-repayment",)
     payload = args.kwargs["json_data"]
+    assert payload["inner"]["repayment"]["amount"] == f"{12 * 10**18}"
     user.vk.verify(
         bytes(payload["signature"]), json.dumps(payload["inner"], separators=(",", ":")).encode()
     )

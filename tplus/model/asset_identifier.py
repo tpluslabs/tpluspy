@@ -5,6 +5,7 @@ from eth_pydantic_types.address import AddressType
 from eth_pydantic_types.hex.str import HexStr32
 from pydantic import model_serializer, model_validator
 from pydantic_core.core_schema import str_schema, with_info_before_validator_function
+from typing_extensions import Self
 
 from tplus.model.chain_address import ChainAddress, validate_chain_address
 from tplus.utils.address import to_evm_address
@@ -31,7 +32,7 @@ class Address32(HexStr32):
         return super().__eth_pydantic_validate__(value, info=info, prefixed=False, **kwargs)
 
     @classmethod
-    def from_evm_address(cls, address: "EvmAddress | str") -> "Address32":
+    def from_evm_address(cls, address: "EvmAddress | str") -> Self:
         address_hex = to_evm_address(address).removeprefix("0x").lower()
         return cls(address_hex.ljust(cls.size * 2, "0"))
 

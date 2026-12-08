@@ -183,7 +183,7 @@ def test_orders_place_off_tick_price(runner, mock_orderbook_client, market):
 
     assert result.exit_code == 2
     assert "Error: Invalid value for --price: " in result.output
-    assert "price 1.055 is not a whole number at 2 book decimals" in result.output
+    assert "price 1.055 is not a whole number at 2 decimals" in result.output
     assert "Traceback" not in result.output
 
 
@@ -205,3 +205,13 @@ def test_cli_server_error_is_click_error(
     assert f"Error: [{BELOW_MINIMUM_CODE}] {BELOW_MINIMUM_MESSAGE}" in place.output
     assert "Traceback" not in place.output
     assert mock_create_limit_order_below_minimum.await_count == 1
+
+
+def test_orders_transfer_unscalable_amount(runner, trader):
+    argv = ["orders", "transfer", "--source", "0", "--target", "1", "--asset", ASSET_ID]
+
+    result = runner.invoke(cli, [*argv, "--amount", "0.0000000000000000001"])
+
+    assert result.exit_code == 2
+    assert "Invalid value for --amount" in result.output
+    assert "Traceback" not in result.output

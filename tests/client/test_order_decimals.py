@@ -2,7 +2,7 @@ from decimal import Decimal
 
 import pytest
 
-from tplus.exceptions import OrderScaleError
+from tplus.exceptions import ScaleError
 from tplus.model.order import CreateOrderRequest
 from tplus.model.order_trigger import OrderTrigger, TriggerAbove
 from tplus.utils.limit_order import create_limit_order_ob_request_payload
@@ -178,7 +178,7 @@ async def test_create_order_refuses_unscalable_value(
 ):
     client, order_book = build_order_client(2, -3)
 
-    with pytest.raises(OrderScaleError, match=f"^{field} .*{error_match}") as error:
+    with pytest.raises(ScaleError, match=f"^{field} .*{error_match}") as error:
         await getattr(client, method)(side="Buy", asset_id=asset_id, **order_kwargs)
 
     assert error.value.field == field
@@ -255,7 +255,7 @@ async def test_to_book_units_refuses_non_decimal(
     client, order_book = build_order_client(2, 4)
 
     with pytest.raises(
-        OrderScaleError,
+        ScaleError,
         match=f"must be a Decimal in whole units; .*pass it to {raw_method}$",
     ):
         await getattr(client, method)(asset_id=asset_id, **order_kwargs)

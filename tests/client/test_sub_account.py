@@ -1,4 +1,5 @@
 import json
+from decimal import Decimal
 from types import SimpleNamespace
 
 import pytest
@@ -100,8 +101,11 @@ async def test_transfer_response_preserved(monkeypatch, result):
     client = OrderBookClient(default_user=User())
 
     async def send(payload):
-        assert payload["inner"]["transfer_amount"] == "10"
+        assert payload["inner"]["transfer_amount"] == f"{15 * 10**17}"
         return result
 
     monkeypatch.setattr(client, "_send_transfer_request", send)
-    assert await client.request_transfer(0, 1, AssetIdentifier.model_validate("1"), 10) == result
+    asset = AssetIdentifier.model_validate("1")
+    actual = await client.request_transfer(0, 1, asset, Decimal("1.5"))
+
+    assert actual == result

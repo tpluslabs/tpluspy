@@ -128,6 +128,21 @@ def _symbol_map_markets_pages(mocker):
     mocker.patch.object(OrderBookClient, "get_markets", fake_get_markets)
 
 
+def test_markets_list_reports_the_symbol_the_oms_serves(runner, user_dir, mocker):
+    runner.invoke(cli, ["accounts", "add", "trader", "--private-key", PRIVATE_KEY_HEX])
+    _symbol_map_markets_pages(mocker)
+
+    result = runner.invoke(cli, ["markets", "list", "--output-format", "json", "--no-pager"])
+    assert result.exit_code == 0, result.output
+
+    records = {record["asset_id"]: record for record in json.loads(result.output)}
+    assert records["2"]["symbol"] == "BTC"
+    assert records["2"]["asset_class"] == "crypto"
+    assert records["2"]["representations"] == ["BTC", "XBT"]
+    # A market the OMS serves no symbol for shows none.
+    assert records["1"]["symbol"] is None
+
+
 def test_markets_symbol_map_raw_groups_markets_by_symbol(runner, user_dir, mocker):
     runner.invoke(cli, ["accounts", "add", "trader", "--private-key", PRIVATE_KEY_HEX])
     _symbol_map_markets_pages(mocker)

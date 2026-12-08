@@ -11,38 +11,33 @@ Ed25519 user-key signing, and an optional Ape-based EVM layer.
 
 ## First time here? Onboard the user — start here
 
-If a user has just cloned this repo and wants to get started — connect their
-wallet/EVM key to T+, find out whether they already have a T+ account and see
-what's in it, or create a new frontend-compatible account — run the onboarding
-flow. It is defined once, in the skill at
-[`.claude/skills/onboard/SKILL.md`](.claude/skills/onboard/SKILL.md), and is
-exposed to Codex CLI through the repo skill path
-[`.agents/skills/onboard`](.agents/skills/onboard).
+Use the onboarding skill for account setup and the path to a validated quote:
+[`.claude/skills/onboard/SKILL.md`](.claude/skills/onboard/SKILL.md).
+Claude Code exposes `/onboard`; Codex CLI discovers the same skill through
+[`.agents/skills/onboard`](.agents/skills/onboard): choose `onboard` from `/skills`
+or enter `$onboard onboard me to Tplus`. Launch from the user's workspace with
+the skill linked there, or from this package root. Keep `.env` and generated
+trading scripts in the user's workspace.
 
-**Codex CLI:** run `codex` from this repo, type `/skills`, and choose
-`onboard`; or invoke it directly with `$onboard onboard me to T+`. The older
-[`prompts/onboard.md`](prompts/onboard.md) custom prompt is kept only as a
-legacy fallback.
+The skill is the workflow authority; follow its steps and completion criteria.
+The helper resolves current and legacy EVM wallet accounts with the SDK, or
+loads a saved Ed25519 identity with `--tplus-account ALIAS`. It reads
+`TPLUS_API_BASE_URL` from `.env`; wallet mode also needs `TPLUS_PRIVATE_KEY`.
+Never replace an existing account with a newly derived identity. Use
+`--account-public-key USER_ID` when a wallet controls several accounts.
 
-The flow, in short:
+`onboard.py` prints its result after `=== ONBOARD_RESULT_JSON ===`.
+`lookup_failed` is not evidence of absence; resolve the error before any deposit.
+`existing_account` confirms existence; report any failed account reads honestly.
+`no_account` permits preparing a first deposit to the selected User ID, with a
+preview and the user's authorization before execution. Full onboarding continues
+through Funding account transfer, signer setup, readiness and trade simulation,
+and the agreed quote/cancel validation; account lookup alone is not completion.
 
-1. Ensure `TPLUS_PRIVATE_KEY` (a 0x-prefixed EVM private key) and
-   `TPLUS_API_BASE_URL` are in `.env`. If `TPLUS_PRIVATE_KEY` is missing, ask the
-   user to add it — it's the wallet key the T+ frontend uses; the T+ identity is
-   derived from it and the key is never broadcast.
-2. Run `python .agents/skills/onboard/scripts/onboard.py` (pass `--env-file` if
-   `.env` isn't in the cwd). It derives the identity, looks it up via
-   `POST /multisig/signers`, and prints a JSON result after
-   `=== ONBOARD_RESULT_JSON ===`. Branch on `status`.
-3. `existing_account` → summarize the account state in the JSON and use
-   [`.claude/skills/onboard/reference/tpluspy-primer.md`](.claude/skills/onboard/reference/tpluspy-primer.md)
-   to help the user build scripts. `no_account` → guide
-   `python .agents/skills/onboard/scripts/create_account.py` (preview, then
-   `--execute`); creating an account needs USDC on Arbitrum and an allow-listed
-   depositor. See `SKILL.md` for the full branch logic and prerequisites.
-
-Onboarding deps: `pip install eth-account eth-keys` (add `web3` to create an
-account). These are **not** part of the tpluspy core install.
+Wallet mode needs `eth-account` and `eth-keys`; account creation also needs
+`web3`. Install `pip install -e ".[evm]"` from this package for those dependencies.
+The [primer](.claude/skills/onboard/reference/tpluspy-primer.md) covers client
+selection, identity reuse and the trading steps.
 
 ## Secret handling
 
@@ -58,12 +53,10 @@ account). These are **not** part of the tpluspy core install.
   not installed. Never import `ape`/`hexbytes` at module top-level outside
   `tplus/evm/`. Anything touching vaults/registry/deposits needs
   `pip install "tpluspy[evm]"`.
-- **T+ has its own signing scheme.** Off-chain requests are Ed25519 over compact
-  JSON via `User.sign()`; on-chain payloads use a T+-specific structured message.
-  Do **not** use generic Ethereum tooling (`eth_account.sign_typed_data`, etc.)
-  for T+ flows. The one exception is the onboarding key derivation, which uses
-  `eth_account` personal-sign only to reproduce the frontend's wallet-login
-  signature — never as a T+ request signature.
+- **Use the SDK signing paths.** Master-key requests use Ed25519 over compact
+  JSON; wallet-backed additional signers use `EvmDelegatedUser.signing_parts()`.
+  Resolve wallet accounts through `resolve_evm_user`; do not implement request
+  signatures with generic Ethereum tooling such as `sign_typed_data`.
 - **Async-first, Pydantic v2, Python 3.10+.** Raise the specific exception from
   `tplus.exceptions`; don't swallow into bare `Exception`.
 - **Don't run the test suite in agent sessions** unless asked; the user runs tests.
@@ -73,11 +66,15 @@ account). These are **not** part of the tpluspy core install.
 tpluspy ships a `tplus` CLI; for many goals it's faster than a script. The `tplus`
 command exists after `pip install -e .` (otherwise `python -m tplus._cli ...`); it
 honors `TPLUS_API_BASE_URL` as the single URL (orderbook = that host; market-data
-derived `oms`->`mds`) and auths from its own keystore:
+derived `oms`->`mds`) and auths from its own keystore. It does not load `.env`.
+The import below is for an onboarded Ed25519 master key; a delegated wallet
+account stays on the SDK path. Run the import in the user's terminal and verify
+the public User ID before using the alias:
 
 ```bash
 export TPLUS_API_BASE_URL=https://oms.tplus.cx   # the only URL the CLI needs (per-service vars override)
 python .agents/skills/onboard/scripts/onboard.py --register-cli-account   # import key (encrypted; never printed)
+tplus accounts show onboard
 export TPLUS_ACCOUNT=onboard
 ```
 

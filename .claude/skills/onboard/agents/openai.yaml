@@ -1,4 +1,4 @@
 interface:
-  display_name: "T+ Onboarding"
-  short_description: "Set up or inspect a T+ account"
-  default_prompt: "Use $onboard to onboard me to T+."
+  display_name: "Tplus Onboarding"
+  short_description: "Set up a Tplus account and validate trading"
+  default_prompt: "Use $onboard to onboard me to Tplus."

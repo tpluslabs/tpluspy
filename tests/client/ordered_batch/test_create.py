@@ -207,7 +207,7 @@ async def test_execute_ordered_batch_unscalable_price_is_not_sent(
     assert (report.results[0].outcome, report.results[0].reason) == (
         ActionOutcome.FAILED,
         "could not prepare the step, nothing was sent: "
-        f"price {UNSCALABLE_PRICE} is not a whole number at {PRICE_DECIMALS} book decimals",
+        f"price {UNSCALABLE_PRICE} is not a whole number at {PRICE_DECIMALS} decimals",
     )
     assert report.results[0].order_id == order_id
     assert order_book.orders == []

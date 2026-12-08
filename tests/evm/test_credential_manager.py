@@ -9,7 +9,13 @@ from tplus.evm.contracts import (
     DepositVault,
     read_genesis,
 )
-from tplus.evm.governance import OperationScheduled, OperatorKey, build_mock_quote
+from tplus.evm.governance import (
+    OperationScheduled,
+    OperatorKey,
+    build_attestation_claims,
+    build_attestation_packet,
+    build_mock_quote,
+)
 from tplus.model.config import ChainConfig
 from tplus.utils.universe import Universe
 
@@ -53,7 +59,7 @@ def operator_keys():
 
 @pytest.fixture
 def signer_keys():
-    return [OperatorKey.create().address for _ in range(2)]
+    return [OperatorKey.create() for _ in range(2)]
 
 
 def test_credential_manager_attests_rotates_and_syncs_a_vault(
@@ -63,19 +69,20 @@ def test_credential_manager_attests_rotates_and_syncs_a_vault(
     assert int(manager.automataVerifier(), 16) == 0
 
     for operator_key, signer_key in zip(operator_keys, signer_keys, strict=True):
-        op_id = manager.attest(
-            build_mock_quote(signer_key, operator_key.address), operator_key, sender=owner
+        claims = build_attestation_claims(
+            signer_key.public_key, operator_key.address, tuple(manager.getRootManager())
         )
-        manager.execute_key_rotation(op_id, operator_key.address, signer_key, sender=owner)
+        op_id = manager.attest(build_mock_quote(claims), claims, operator_key, sender=owner)
+        manager.execute_key_rotation(op_id, operator_key.address, signer_key.address, sender=owner)
 
-        assert manager.get_attested_key(operator_key.address) == signer_key
+        assert manager.get_attested_key(operator_key.address) == signer_key.address
 
     manager.set_withdrawal_quorum(2, operator_keys=operator_keys, sender=owner)
     manager.sync_vault_governance_snapshot(vault.chain_address.chain_id, sender=owner)
 
     assert manager.withdrawalQuorum() == 2
     assert vault.withdrawalQuorum() == 2
-    assert all(vault.isAdministrator(signer_key) for signer_key in signer_keys)
+    assert all(vault.isAdministrator(signer_key.address) for signer_key in signer_keys)
 
 
 def test_install_vault_signers_attests_once_and_always_syncs(
@@ -84,11 +91,23 @@ def test_install_vault_signers_attests_once_and_always_syncs(
     operator_key, signer_key = operator_keys[0], signer_keys[0]
     owner, manager, vault = manager_stack_factory([operator_key])
 
-    manager.install_vault_signers(vault, operator_key, signer_key, sender=owner)
+    manager.install_vault_signers(
+        vault,
+        operator_key,
+        signer_key.address,
+        sender=owner,
+        runtime_public_key=signer_key.public_key,
+    )
     sequence = manager.lastAttestationSequence(operator_key.address)
-    sync_receipt = manager.install_vault_signers(vault, operator_key, signer_key, sender=owner)
+    sync_receipt = manager.install_vault_signers(
+        vault,
+        operator_key,
+        signer_key.address,
+        sender=owner,
+        runtime_public_key=signer_key.public_key,
+    )
 
-    assert vault.isAdministrator(signer_key)
+    assert vault.isAdministrator(signer_key.address)
     # The vault's genesis took the operator's first attestation and the manager's first commit.
     assert manager.lastAttestationSequence(operator_key.address) == sequence == 2
     sync_event = manager.backend.get_event_args(
@@ -97,33 +116,30 @@ def test_install_vault_signers_attests_once_and_always_syncs(
     assert sync_event["version"] == 2
 
 
-def test_submit_node_attestation_accepts_the_shared_vector(
+def test_submit_node_attestation_accepts_claims_commitment(
     manager_factory,
     attestation_universe_id,
     operator_key,
-    attestation_quote,
     attestation_sequence,
-    expected_packet_digest,
-    expected_packet_signature,
 ):
     owner, _, manager = manager_factory([operator_key], 1, attestation_universe_id)
-    signer_key = to_checksum_address(attestation_quote[:20])
-
+    runtime = OperatorKey.create()
+    claims = build_attestation_claims(
+        runtime.public_key, operator_key.address, tuple(manager.getRootManager())
+    )
+    quote = build_mock_quote(claims)
+    digest, signature = build_attestation_packet(
+        bytes(manager.domainSeparator()), quote, attestation_sequence, operator_key
+    )
     receipt = manager.submitNodeAttestationOnChain(
-        attestation_quote,
-        DEV_TCB_EVALUATION_NUMBER,
-        attestation_sequence,
-        expected_packet_signature,
-        sender=owner,
+        quote, claims, DEV_TCB_EVALUATION_NUMBER, attestation_sequence, signature, sender=owner
     )
     schedule_event = OperationScheduled.from_receipt(receipt, manager.contract, manager.backend)
-    op_id = bytes(schedule_event.op_id)
-    manager.execute_key_rotation(op_id, operator_key.address, signer_key, sender=owner)
-
-    assert bytes(manager.attestationPacketDigest(attestation_quote, attestation_sequence)) == (
-        expected_packet_digest
+    manager.execute_key_rotation(
+        bytes(schedule_event.op_id), operator_key.address, runtime.address, sender=owner
     )
-    assert manager.get_attested_key(operator_key.address) == signer_key
+    assert bytes(manager.attestationPacketDigest(quote, attestation_sequence)) == digest
+    assert manager.get_attested_key(operator_key.address) == runtime.address
 
 
 def test_deploy_proxy_rejects_another_universe(manager_factory, vault_factory):
@@ -149,7 +165,9 @@ def test_vault_behind_a_receiver_starts_from_a_manager_on_another_chain(
 ):
     owner, _, manager = manager_factory(operator_keys, len(operator_keys))
     for operator_key, signer_key in zip(operator_keys, signer_keys, strict=True):
-        manager.attest_signer(operator_key, signer_key, sender=owner)
+        manager.attest_signer(
+            operator_key, signer_key.address, sender=owner, runtime_public_key=signer_key.public_key
+        )
 
     # A second chain, where the vault's credential manager is a receiver with no snapshot.
     vault_chain = Web3Backend(web3=build_eth_tester_web3(), is_local=True)
@@ -169,5 +187,5 @@ def test_vault_behind_a_receiver_starts_from_a_manager_on_another_chain(
     assert genesis == manager.get_governance_snapshot()
     assert to_checksum_address(vault.credentialManager()) == receiver
     assert vault.withdrawalQuorum() == manager.withdrawalQuorum()
-    assert all(vault.isAdministrator(signer_key) for signer_key in signer_keys)
+    assert all(vault.isAdministrator(signer_key.address) for signer_key in signer_keys)
     assert not any(vault.isAdministrator(operator_key.address) for operator_key in operator_keys)

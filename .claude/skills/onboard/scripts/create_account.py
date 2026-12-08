@@ -1,35 +1,15 @@
 #!/usr/bin/env python3
-"""Create a frontend-compatible T+ account from your EVM key.
+"""Preview or submit the first deposit for a Tplus account.
 
-A T+ account is bootstrapped on-chain: you deposit USDC into the T+ vault, and
-that deposit registers your account's master key + initial signer config. This
-script derives the same keys the T+ frontend would (from ``TPLUS_PRIVATE_KEY``)
-and submits the vault ``deposit`` so the account is usable from BOTH the frontend
-(secp256k1 wallet signer) and tpluspy (Ed25519 master key).
-
-It is a generated template — copy it into your own workspace and adapt the
-amount / multisig thresholds as needed.
-
-Safety: dry-run by default. It only reads chain + registry state and prints a
-plan. Pass ``--execute`` to actually broadcast the approve + deposit txs.
-
-Prerequisites for ``--execute``:
-  * Your EVM address (from TPLUS_PRIVATE_KEY) holds USDC on Arbitrum.
-  * Your EVM address is allow-listed as a depositor (``vault.canDeposit`` true).
-    Allow-listing is an operator action (tpluslabs/harness "Set Depositor
-    Status"); ask whoever runs your T+ deployment if canDeposit is false.
-
-NOTE ON SIGNING: ``eth_account`` personal-sign here only reproduces the
-frontend's wallet-login signature for *key derivation*. The T+ master-config
-signature is Ed25519 via ``User.sign()`` — the protocol's own scheme.
-
-Requires: ``pip install web3 eth-account eth-keys`` (plus tpluspy itself).
+The EVM wallet pays for the deposit and becomes an account signer. The master
+key is derived through the SDK, or loaded from --tplus-account to preserve an
+existing local identity. Preview the chain, deposit contract, token, amount and
+account multisig before --execute broadcasts approval and deposit transactions.
 """
 
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import os
 import re
@@ -51,21 +31,15 @@ if (_REPO_TPLUSPY / "tplus" / "__init__.py").exists():
 # when web3 / eth-account / eth-keys aren't installed; main() reports the gap.
 try:
     from eth_account import Account  # noqa: E402
-    from eth_account.messages import encode_defunct  # noqa: E402
-    from eth_keys import keys  # noqa: E402
     from web3 import Web3  # noqa: E402
 
-    from tplus.utils.user import User  # noqa: E402
+    from tplus.utils.user import User, load_user  # noqa: E402
+    from tplus.utils.user.evm import recover_signer_key  # noqa: E402
+    from tplus.utils.user.model import sign_master_key_message  # noqa: E402
 
     _MISSING_DEP: ModuleNotFoundError | None = None
 except ModuleNotFoundError as err:  # noqa: E402
     _MISSING_DEP = err
-
-# Must match onboard.py and the T+ frontend byte-for-byte.
-MASTER_KEY_MESSAGE = (
-    "tplus-core: authorize account\n\n"
-    "This signature derives your wallet signer key and will never be broadcast to the blockchain."
-)
 
 EVM_KEY_ENV = "TPLUS_PRIVATE_KEY"
 BASE_URL_ENV = "TPLUS_API_BASE_URL"
@@ -156,12 +130,20 @@ ERC20_ABI = [
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Create a frontend-compatible T+ account.")
+    parser = argparse.ArgumentParser(description="Preview or submit a first Tplus deposit.")
     parser.add_argument("--env-file", type=Path, default=Path(".env"))
     parser.add_argument("--key-env", default=EVM_KEY_ENV)
     parser.add_argument("--base-url-env", default=BASE_URL_ENV)
     parser.add_argument("--rpc-url", default="")
-    parser.add_argument("--amount-usdc", default="10")
+    parser.add_argument(
+        "--amount", "--amount-usdc", dest="amount", default="10", help="Whole token units."
+    )
+    parser.add_argument(
+        "--token", help="Explicit EVM token address; otherwise use a USD representation."
+    )
+    parser.add_argument(
+        "--tplus-account", metavar="ALIAS", help="Use this saved Ed25519 master key."
+    )
     parser.add_argument("--chain-id", type=int, default=42161)
     # 1/1/1/1 = the frontend secp signer (weight 1) can act on its own, matching
     # the frontend-compatible demo provisioning defaults.
@@ -206,7 +188,7 @@ def update_env_file(path: Path, updates: dict[str, str]) -> None:
     if missing:
         if existing and existing[-1].strip():
             existing.append("")
-        existing.append("# T+ account creation")
+        existing.append("# Tplus account creation")
         existing.extend(f"{k}={updates[k]}" for k in missing)
     path.write_text("\n".join(existing) + "\n")
 
@@ -219,10 +201,9 @@ def normalize_hexkey(value: str) -> str:
 def derive_identity(evm_private_key: str) -> dict[str, Any]:
     evm_private_key = normalize_hexkey(evm_private_key)
     evm_account = Account.from_key(evm_private_key)
-    signed = Account.sign_message(encode_defunct(text=MASTER_KEY_MESSAGE), evm_private_key)
-    digest = hashlib.sha512(bytes(signed.signature)).digest()
-    tplus_user = User(private_key="0x" + digest[:32].hex())
-    secp_pub = keys.PrivateKey(digest[32:64]).public_key.to_compressed_bytes()
+    signature = sign_master_key_message(evm_account)
+    tplus_user = User.from_evm_account(evm_account, signature=signature)
+    secp_pub = recover_signer_key(signature)
     return {
         "evm_address": evm_account.address,
         "tplus_user": tplus_user,
@@ -241,8 +222,10 @@ def fetch_json(base_url: str, path: str) -> Any:
         return json.load(response)
 
 
-def registry_addresses(base_url: str, chain_id: int) -> tuple[str, str]:
-    """Resolve (vault, USDC) addresses for ``chain_id`` from the T+ registry."""
+def registry_addresses(
+    base_url: str, chain_id: int, token_address: str | None = None
+) -> tuple[str, str]:
+    """Resolve deposit contract and token addresses for ``chain_id`` from the Tplus registry."""
     vaults = fetch_json(base_url, "/registry/vaults")
     assets = fetch_json(base_url, "/registry/assets")
 
@@ -254,6 +237,9 @@ def registry_addresses(base_url: str, chain_id: int) -> tuple[str, str]:
             break
     if vault is None:
         raise RuntimeError(f"No vault registered for chain {chain_id}")
+
+    if token_address:
+        return vault, Web3.to_checksum_address(token_address)
 
     usdc = None
     for key in assets.get("0", {}):
@@ -272,7 +258,7 @@ def build_signer_config(
 ) -> tuple[list[dict[str, Any]], list[tuple[bytes, int, int, int, int, int]]]:
     raw = bytes.fromhex(pubkey_hex.removeprefix("0x"))
     if len(raw) != 33 or raw[0] not in (2, 3):
-        raise ValueError("frontend signer must be a 33-byte compressed secp256k1 key")
+        raise ValueError("wallet signer must be a 33-byte compressed secp256k1 key")
     # key_type 1 == secp256k1; key_prefix is the compression byte (0x02/0x03).
     signable = [
         {
@@ -337,8 +323,8 @@ def main() -> None:
         raise SystemExit(
             f"create_account.py needs extra deps (missing: {_MISSING_DEP.name}). Install them:\n"
             "  pip install web3 eth-account eth-keys\n"
-            "Creating an account also requires USDC AND ETH (gas) on Arbitrum, and your EVM "
-            "address allow-listed as a depositor (canDeposit). See SKILL.md Step 3b."
+            "Creating an account also requires the deposit token and native gas token, and your EVM "
+            "address allow-listed as a depositor (canDeposit). See SKILL.md."
         )
     env = load_env_file(args.env_file)
 
@@ -353,6 +339,9 @@ def main() -> None:
         raise RuntimeError(f"{args.base_url_env} is required")
 
     ident = derive_identity(evm_key)
+    if args.tplus_account:
+        ident["tplus_user"] = load_user(args.tplus_account)
+        ident["tplus_public_key"] = ident["tplus_user"].public_key
     # The EVM key is both the derivation source and the depositor/tx signer.
     depositor = Account.from_key(normalize_hexkey(evm_key))
 
@@ -369,31 +358,25 @@ def main() -> None:
     if w3.eth.chain_id != args.chain_id:
         raise RuntimeError(f"RPC chain_id={w3.eth.chain_id}, expected {args.chain_id}")
 
-    vault_address, usdc_address = registry_addresses(base_url, args.chain_id)
+    vault_address, usdc_address = registry_addresses(base_url, args.chain_id, args.token)
     vault = w3.eth.contract(address=vault_address, abi=VAULT_ABI)
     token = w3.eth.contract(address=usdc_address, abi=ERC20_ABI)
     decimals = token.functions.decimals().call()
     symbol = token.functions.symbol().call()
-    amount_atomic = int(Decimal(args.amount_usdc) * (10**decimals))
+    amount_atomic = int(Decimal(args.amount) * (10**decimals))
     if amount_atomic <= 0:
         raise RuntimeError("Deposit amount must be positive")
 
     signable_signers, onchain_signers = build_signer_config(ident["secp_public_key_hex"])
-    config_payload = initial_config_payload(
-        args.master_weight,
-        args.low_threshold,
-        args.medium_threshold,
-        args.high_threshold,
-        signable_signers,
-    )
-    master_signature = ident["tplus_user"].sign(config_payload)
 
     user_b32 = bytes.fromhex(ident["tplus_public_key"])
     deposit_count = vault.functions.depositCounts(user_b32).call()
     can_deposit = vault.functions.canDeposit(depositor.address).call()
     balance = token.functions.balanceOf(depositor.address).call()
     allowance = token.functions.allowance(depositor.address, vault_address).call()
+    gas_balance = w3.eth.get_balance(depositor.address)
 
+    print(f"chain_id={w3.eth.chain_id} rpc_url={rpc_url}")
     print(f"evm_address (depositor)      = {depositor.address}")
     print(f"tplus_public_key (account id)= {ident['tplus_public_key']}")
     print(f"frontend_secp256k1_signer    = {ident['secp_public_key_hex']}")
@@ -404,7 +387,7 @@ def main() -> None:
     )
     print(
         f"deposit_count={deposit_count} can_deposit={can_deposit} "
-        f"balance_atomic={balance} allowance_atomic={allowance} amount_atomic={amount_atomic}"
+        f"balance_atomic={balance} allowance_atomic={allowance} amount_atomic={amount_atomic} gas_balance_wei={gas_balance}"
     )
 
     if deposit_count != 0:
@@ -414,14 +397,28 @@ def main() -> None:
     if not can_deposit:
         raise RuntimeError(
             f"{depositor.address} is not allow-listed for deposit (canDeposit=false). "
-            "Ask your T+ operator to set depositor status for this address."
+            "Ask your Tplus operator to set depositor status for this address."
         )
     if balance < amount_atomic:
         raise RuntimeError(f"Insufficient {symbol}: balance {balance}, need {amount_atomic}")
 
+    if gas_balance == 0:
+        raise RuntimeError("Fund the depositor with the chain's native gas token before execution.")
+
     if not args.execute:
-        print("\ndry_run=true — re-run with --execute to broadcast approve + deposit.")
+        print(
+            "\ndry_run=true — re-run with the same options plus --execute to broadcast approve + deposit."
+        )
         return
+
+    config_payload = initial_config_payload(
+        args.master_weight,
+        args.low_threshold,
+        args.medium_threshold,
+        args.high_threshold,
+        signable_signers,
+    )
+    master_signature = ident["tplus_user"].sign(config_payload)
 
     if allowance < amount_atomic:
         approve_tx = token.functions.approve(vault_address, amount_atomic).build_transaction(

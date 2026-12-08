@@ -20,15 +20,17 @@ from tplus.cli_tools import (
     order_quantity_option,
     output_format_option,
     render,
+    transfer_amount_option,
 )
-from tplus.exceptions import OrderScaleError
+from tplus.exceptions import ScaleError
 
 T = TypeVar("T")
 
-ORDER_OPTION_BY_FIELD = {
+OPTION_BY_FIELD = {
     "price": "--price",
     "quantity": "--quantity",
     "base_quantity": "--quantity",
+    "transfer_amount": "--amount",
 }
 
 
@@ -75,22 +77,22 @@ def _place(
         if price is None:
             raise click.UsageError("--price is required for limit orders.")
 
-        response = _run_order_request(
+        response = _run_request(
             client.create_limit_order(quantity=quantity, price=price, side=side, asset_id=asset)
         )
     else:
-        response = _run_order_request(
+        response = _run_request(
             client.create_market_order(side=side, base_quantity=quantity, asset_id=asset)
         )
 
     click.echo(response.model_dump_json(indent=2))
 
 
-def _run_order_request(request: Coroutine[Any, Any, T]) -> T:
+def _run_request(request: Coroutine[Any, Any, T]) -> T:
     try:
         return asyncio.run(request)
-    except OrderScaleError as err:
-        raise click.BadParameter(f"{err}", param_hint=ORDER_OPTION_BY_FIELD.get(err.field)) from err
+    except ScaleError as err:
+        raise click.BadParameter(f"{err}", param_hint=OPTION_BY_FIELD.get(err.field)) from err
 
 
 @orders.command("cancel")
@@ -137,7 +139,7 @@ def _replace(
     from tplus.model.asset_identifier import AssetIdentifier
 
     client = cli_ctx.orderbook_client()
-    response, _revision = _run_order_request(
+    response, _revision = _run_request(
         client.replace_order(
             original_order_id=order_id,
             asset_id=AssetIdentifier(asset_id),
@@ -155,16 +157,16 @@ def _replace(
 @click.option("--source", "source_index", type=int, required=True, help="Source sub-account index.")
 @click.option("--target", "target_index", type=int, required=True, help="Target sub-account index.")
 @click.option("--asset", "asset_id", required=True, help="Asset identifier.")
-@click.option("--amount", type=int, required=True)
+@transfer_amount_option()
 @pass_cli_context
 def _transfer(
-    cli_ctx: CLIContext, source_index: int, target_index: int, asset_id: str, amount: int
+    cli_ctx: CLIContext, source_index: int, target_index: int, asset_id: str, amount: Decimal
 ):
     """Transfer between funding and trading accounts."""
     from tplus.model.asset_identifier import AssetIdentifier
 
     client = cli_ctx.orderbook_client()
-    response = asyncio.run(
+    response = _run_request(
         client.request_transfer(source_index, target_index, AssetIdentifier(asset_id), amount)
     )
     click.echo(json.dumps(response, indent=2, default=str))

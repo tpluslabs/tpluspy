@@ -218,3 +218,9 @@ def order_quantity_option(**kwargs) -> Callable:
 def order_price_option(**kwargs) -> Callable:
     kwargs.setdefault("help", "Price in whole units, e.g. 1.5.")
     return click.option("--price", type=DecimalParamType(), **kwargs)
+
+
+def transfer_amount_option(**kwargs) -> Callable:
+    kwargs.setdefault("required", True)
+    kwargs.setdefault("help", "Amount in whole units, e.g. 1.5.")
+    return click.option("--amount", type=DecimalParamType(), **kwargs)

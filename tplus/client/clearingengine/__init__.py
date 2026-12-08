@@ -5,6 +5,7 @@ from tplus.client.clearingengine.admin import AdminClient
 from tplus.client.clearingengine.admin_settlement import AdminSettlementClient
 from tplus.client.clearingengine.approval_durations import ApprovalDurationsClient
 from tplus.client.clearingengine.assetregistry import AdminAssetRegistryClient
+from tplus.client.clearingengine.backstop_target import BackstopTargetClient
 from tplus.client.clearingengine.base import BaseClearingEngineClient
 from tplus.client.clearingengine.cross_venue import CrossVenueClient
 from tplus.client.clearingengine.fee_accounts import FeeAccountClient
@@ -48,6 +49,11 @@ class ClearingEngineClient(BaseClearingEngineClient):
         Admin APIs related to registered assets.
         """
         return AdminAssetRegistryClient.from_client(self)
+
+    @cached_property
+    def backstop_target(self) -> BackstopTargetClient:
+        """The signed backstop user setting and its current replicated value."""
+        return BackstopTargetClient.from_client(self)
 
     @cached_property
     def fee_accounts(self) -> FeeAccountClient:

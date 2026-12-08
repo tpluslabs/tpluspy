@@ -460,6 +460,52 @@ async def test_cancel_orders_via_control_collects_per_order_responses(
 
 
 @pytest.mark.anyio
+async def test_bulk_cancel_keeps_its_responses_after_reconnect_cleanup(
+    control_ws_client, control_ws, mocker
+):
+    disconnect = asyncio.Event()
+
+    async def finish_disconnect():
+        await disconnect.wait()
+        raise ConnectionClosedError(None, None)
+
+    old_ws = mocker.MagicMock()
+    old_ws.closed = True
+    old_ws.__aiter__.side_effect = lambda: old_ws
+    old_ws.__anext__ = mocker.AsyncMock(side_effect=finish_disconnect)
+    control_ws_client._control_ws = old_ws
+    control_ws_client._control_ws_task = asyncio.create_task(control_ws_client._control_ws_reader())
+
+    cancelling = asyncio.create_task(
+        control_ws_client.cancel_orders_via_control(["oid1"], timeout=1.0)
+    )
+    await asyncio.sleep(0)
+    disconnect.set()
+
+    async def sent_request_id():
+        while not control_ws.sent:
+            await asyncio.sleep(0)
+        return control_ws.sent_frame()["request_id"]
+
+    request_id = await asyncio.wait_for(sent_request_id(), timeout=1)
+    control_ws.feed({"type": "ack", "channel": "control", "request_id": request_id, "data": ACK})
+    control_ws.feed(
+        {
+            "type": "event",
+            "channel": "control",
+            "request_id": request_id,
+            "data": build_cancel_response("oid1"),
+        }
+    )
+
+    submission = await asyncio.wait_for(cancelling, timeout=1)
+    assert submission.status == "submitted"
+    assert [response.order_id for response in control_ws_client.control_responses(request_id)] == [
+        "oid1"
+    ]
+
+
+@pytest.mark.anyio
 async def test_cancel_orders_via_control_needs_ws_mode(control_user):
     from tplus.client.orderbook import OrderBookClient
 

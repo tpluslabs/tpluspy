@@ -13,7 +13,7 @@ from tplus.model.order_params import (
     MarketOrderParams,
     ReplaceOrderParams,
 )
-from tplus.model.types import NonNegativeInt, PositiveInt
+from tplus.model.types import NonNegativeInt, PositiveInt, WholeUnits
 
 FULL_BALANCE: Final = "full_balance"
 """The :class:`Transfer` amount that moves the source account's whole balance of the asset."""
@@ -139,8 +139,8 @@ class Transfer(BatchAction):
     source_index: NonNegativeInt
     target_index: NonNegativeInt
     asset: AssetIdentifier
-    amount: PositiveInt | Literal["full_balance"]
-    """Inventory units (1e18), or :data:`FULL_BALANCE` for the balance when the step runs."""
+    amount: WholeUnits | Literal["full_balance"]
+    """Whole units, or :data:`FULL_BALANCE` for the balance when the step runs."""
 
     nonce: NonNegativeInt | None = None
     """The signed nonce, generated when the step is sent if absent."""

@@ -10,27 +10,23 @@ To install, use either `pip` or `uv pip`:
 uv pip install -e .
 ```
 
-## Onboarding with Codex CLI
+## Onboarding with an agent
 
-This repo includes a Codex-discoverable onboarding skill at
-`.agents/skills/onboard` for connecting an EVM wallet key to T+, checking whether
-it already controls a T+ account, and guiding account creation when needed.
+This checkout includes the onboarding skill for Claude Code (`/onboard`) and
+Codex CLI (`/skills` → `onboard`, or `$onboard onboard me to Tplus`). Launch the
+agent from a workspace such as `~/tap-to-boost`, with the skill linked into its
+`.claude/skills/onboard` and `.agents/skills/onboard` directories as shown in the
+setup guide below. Launching from this package root also works.
 
-From the repo root:
+It resolves an existing wallet account or uses a saved Ed25519 account, guides
+first-deposit setup when needed, and continues through funding, signer setup,
+readiness and an agreed quote/cancel drill. See
+[Onboard with an agent](https://docs.tplus.cx/agents/onboard) and the
+[skill](.claude/skills/onboard/SKILL.md).
 
-```text
-codex
-/skills
-```
-
-Choose `onboard`, or invoke it directly with:
-
-```text
-$onboard onboard me to T+
-```
-
-The flow reads `TPLUS_PRIVATE_KEY` and `TPLUS_API_BASE_URL` from `.env`. Do not
-paste private keys into chat.
+Scripts read `TPLUS_API_BASE_URL` from `.env`; wallet mode also reads
+`TPLUS_PRIVATE_KEY`. To use a saved Ed25519 identity, tell the agent its local
+alias (`--tplus-account ALIAS`). Never paste private keys into chat.
 
 ## CLI
 
@@ -143,15 +139,17 @@ The client offers async methods for common REST endpoints:
 **Fetching Data:**
 
 ```python
-# Get Order Book Snapshot for asset index 200
+# Read the best 50 levels per side for asset index 200
+from tplus.client import MarketDataClient
 from tplus.model.asset_identifier import AssetIdentifier
 
-example_asset = AssetIdentifier(Index=200)
-orderbook = await client.get_orderbook_snapshot(example_asset)
+example_asset = AssetIdentifier(200)
+md_client = MarketDataClient("http://localhost:8011", default_user=user)
+orderbook = await md_client.get_orderbook_snapshot(example_asset, limit=50)
 print(f"Snapshot Sequence: {orderbook.sequence_number}")
 
 # Get Klines for an asset
-klines = await client.get_klines(example_asset)
+klines = await md_client.get_klines(example_asset)
 print(f"Klines: {klines}")
 
 # Get Market Details for an asset
@@ -165,9 +163,6 @@ user_orders, _ = await client.get_user_orders()
 print(f"User Orders: {user_orders}")
 
 # Get trades for the user and asset (per-user trades live on the market-data-service)
-from tplus.client import MarketDataClient
-
-md_client = MarketDataClient("http://localhost:8011", default_user=user)
 user_asset_trades = await md_client.get_user_trades_for_asset(example_asset, user=user)
 print(f"User Asset Trades: {user_asset_trades}")
 
@@ -188,7 +183,7 @@ Pass order prices, trigger prices and quantities as `Decimal` in whole units:
 `Decimal("105400.25")` is the price of one base unit in the quote asset and `Decimal("0.15")` is
 0.15 base units. The client scales them by the market's `book_price_decimals` and
 `book_quantity_decimals`. Any other type, or a value that does not scale to a whole `u64`, raises
-`OrderScaleError`. To send book units, build the request yourself and pass it to `send_order`, or
+`ScaleError`. To send book units, build the request yourself and pass it to `send_order`, or
 to `replace_multiple_orders` or `amend_multiple_orders` for a replace or an amend. `TriggerAbove`
 and `TriggerBelow` take only a `Decimal` or an `int`, the book units of a prebuilt request, and
 refuse any other type when built.
@@ -370,7 +365,7 @@ See `examples/ordered_batch.py` for a runnable demonstration.
 | `cancel_all_orders` | none (every market and every sub-account) | no order created before the step is open; `queued` when a market was not dispatched |
 | `cancel_all_orders_for_asset` | `asset_id` (every sub-account) | no order in the market created before the step is open; `queued` when the market was not dispatched |
 | `clear_position` | `account`, `asset_index`, `nonce`? | the clearing engine applied it |
-| `transfer` | `source_index`, `target_index`, `asset`, `amount` (inventory units, or `full_balance`), `nonce`? | the destination was credited |
+| `transfer` | `source_index`, `target_index`, `asset`, `amount` (whole units, or `full_balance`), `nonce`? | the destination was credited |
 
 Every step also takes `allow_failure` (default `false`). Unknown keys are refused. An order step's
 `params` are the order terms of the matching client method (`create_limit_order`,
@@ -403,11 +398,14 @@ Sync orders are not batch steps, because they settle after matching.
 | `unexecuted` | not sent: an earlier step stopped the batch, or the batch deadline passed | |
 
 Each result also carries what is needed to reconcile it by hand: `order_id`, `revision`, `nonce`,
-`amount` (inventory units, as a string), `filled_quantity`, `matures_at_ns`, `dispatched`.
+`amount` (whole units, as a string), `filled_quantity`, `matures_at_ns`, `dispatched`.
 
 #### WebSocket Streaming
 
-The client provides async iterators to stream real-time data:
+To maintain a local orderbook, subscribe to the depth stream and buffer its diffs before calling
+`await md_client.get_orderbook_snapshot(example_asset, limit=-1)`. The default snapshot covers up to
+50 levels per side. Follow the [depth synchronization guide](https://docs.tplus.cx/guides/market-data-client#raw-depth-sync)
+for sequence gaps and resets.
 
 ```python
 from tplus.model.asset_identifier import AssetIdentifier
@@ -417,15 +415,14 @@ from tplus.model.trades import Trade
 example_asset = AssetIdentifier(200)
 
 # Stream Order Book Diffs
-async for diff_update in client.stream_depth(example_asset):
+async for diff_update in md_client.stream_depth(example_asset):
     if isinstance(diff_update, OrderBookDiff):
         print(
             f"[Depth] Seq={diff_update.sequence_number}, Asks={len(diff_update.asks)}, Bids={len(diff_update.bids)}"
         )
-    # Add logic to handle the update, e.g., update a local order book
 
 # Stream Finalized Trades
-async for trade in client.stream_finalized_trades():
+async for trade in md_client.stream_finalized_trades():
     if isinstance(trade, Trade):
         print(f"[Trade] ID: {trade.trade_id}, Price: {trade.price}, Qty: {trade.quantity}")
 # Add logic to handle the trade

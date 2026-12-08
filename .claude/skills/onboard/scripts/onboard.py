@@ -1,46 +1,24 @@
 #!/usr/bin/env python3
-"""First-time T+ onboarding from an EVM private key.
+"""Resolve and inspect a Tplus account without moving funds.
 
-Reads an EVM private key from ``TPLUS_PRIVATE_KEY`` in your ``.env``, derives the
-*frontend-compatible* T+ identity from it (the exact key derivation the T+
-terminal frontend performs on wallet login), and then:
-
-* If that identity already controls a T+ account, dumps the account state
-  (multisig signers, inventory, solvency, margin, positions, open orders,
-  recent trades) so your agent has full context.
-* Otherwise, reports that no account exists yet and points you at
-  ``create_account.py`` to create a frontend-compatible account.
-
-Nothing here moves funds and nothing is written on-chain. The wallet signature
-used for derivation is *never broadcast* — it only seeds the key derivation.
-
-NOTE ON SIGNING: this script calls ``eth_account`` personal-sign **only to
-reproduce the frontend's wallet-login signature for key derivation**. This is
-NOT a T+ request-signing path. T+ requests are signed with Ed25519 over compact
-JSON via ``User.sign()`` (see tpluspy's ``claude.md`` → "Signing model"). Do not
-copy this ``eth_account`` usage into T+ request flows.
-
-Requires: ``pip install eth-account eth-keys`` (plus tpluspy itself).
+Use an EVM wallet from TPLUS_PRIVATE_KEY or an existing local Ed25519 account
+with --tplus-account. Wallet accounts are resolved through the SDK's current
+and legacy signer lookup. A new wallet gets a deterministic master key for its
+first deposit. Private keys are never printed or written to the result.
 """
-
-from __future__ import annotations
 
 import argparse
 import asyncio
-import hashlib
 import json
 import logging
 import os
 import re
 import sys
-import urllib.error
-import urllib.request
+from contextlib import AsyncExitStack
 from pathlib import Path
 from typing import Any
 
-from eth_account import Account
-from eth_account.messages import encode_defunct
-from eth_keys import keys
+import httpx
 
 # --- Import THIS repo's tpluspy, not a stale `pip install tpluspy` -----------
 # Running `python3 path/to/onboard.py` puts the SCRIPT's directory on sys.path[0]
@@ -54,19 +32,17 @@ _REPO_TPLUSPY = Path(__file__).resolve().parents[4]
 if (_REPO_TPLUSPY / "tplus" / "__init__.py").exists():
     sys.path.insert(0, str(_REPO_TPLUSPY))
 
-from tplus.asset_metadata import asset_metadata_dict  # noqa: E402
+from tplus._cli._context import _derive_market_data_base_url  # noqa: E402
+from tplus.client import MarketDataClient, TplusApiClient  # noqa: E402
 from tplus.client.orderbook import OrderBookClient  # noqa: E402
-from tplus.utils.user import User  # noqa: E402
+from tplus.exceptions import NotFoundError  # noqa: E402
+from tplus.utils.user import EvmDelegatedUser, User, load_user  # noqa: E402
+from tplus.utils.user.evm import recover_signer_key  # noqa: E402
+from tplus.utils.user.model import coerce_account_public_key, sign_master_key_message  # noqa: E402
 
 # Absolute paths so commands we print are copy-pasteable from any cwd.
 _THIS = Path(__file__).resolve()
 _CREATE_ACCOUNT = _THIS.parent / "create_account.py"
-
-# The exact message the T+ frontend signs on wallet login. Must match byte-for-byte.
-MASTER_KEY_MESSAGE = (
-    "tplus-core: authorize account\n\n"
-    "This signature derives your wallet signer key and will never be broadcast to the blockchain."
-)
 
 EVM_KEY_ENV = "TPLUS_PRIVATE_KEY"
 BASE_URL_ENV = "TPLUS_API_BASE_URL"
@@ -87,22 +63,36 @@ BROWSERISH_HEADERS = {
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="First-time T+ onboarding from an EVM key.")
+    parser = argparse.ArgumentParser(description="Resolve and inspect a Tplus account.")
     parser.add_argument("--env-file", type=Path, default=Path(".env"))
     parser.add_argument(
         "--key-env", default=EVM_KEY_ENV, help="Env var holding the EVM private key."
     )
     parser.add_argument(
-        "--base-url-env", default=BASE_URL_ENV, help="Env var holding the T+ API base URL."
+        "--base-url-env", default=BASE_URL_ENV, help="Env var holding the Tplus API base URL."
     )
     parser.add_argument(
         "--write-env",
         dest="write_env",
         action="store_true",
         default=True,
-        help="Write the *public* derived keys back to .env (default).",
+        help="Write the public identity fields back to .env (default).",
     )
     parser.add_argument("--no-write-env", dest="write_env", action="store_false")
+    identity = parser.add_mutually_exclusive_group()
+    identity.add_argument("--tplus-account", metavar="ALIAS", help="Use a saved Ed25519 account.")
+    identity.add_argument(
+        "--account-public-key",
+        metavar="USER_ID",
+        help="Select an account controlled by the wallet.",
+    )
+    endpoints = parser.add_mutually_exclusive_group()
+    endpoints.add_argument(
+        "--market-data-base-url", help="MDS URL; overrides TPLUS_MARKET_DATA_BASE_URL."
+    )
+    endpoints.add_argument(
+        "--gateway", action="store_true", help="The base URL fronts both OMS and MDS."
+    )
     parser.add_argument("--trades-limit", type=int, default=20)
     parser.add_argument(
         "--register-cli-account",
@@ -111,13 +101,16 @@ def parse_args() -> argparse.Namespace:
         default=None,
         metavar="ALIAS",
         help=(
-            "Import the derived T+ key into the local `tplus` CLI keystore under ALIAS "
-            "(default 'onboard') so `tplus --tplus-account ALIAS ...` authenticates as this "
+            "Import the derived Tplus key into the local `tplus` CLI keystore under ALIAS "
+            "(default 'onboard') so `tplus balance --tplus-account ALIAS` authenticates as this "
             "account. The private key is never printed. Set TPLUS_PASSWORD to import without "
             "an interactive keystore-password prompt."
         ),
     )
-    return parser.parse_args()
+    args = parser.parse_args()
+    if args.tplus_account and args.register_cli_account:
+        parser.error("--tplus-account already selects a CLI keyfile; omit --register-cli-account")
+    return args
 
 
 # --------------------------------------------------------------------------- #
@@ -158,7 +151,7 @@ def update_env_file(path: Path, updates: dict[str, str]) -> list[str]:
     if missing:
         if existing and existing[-1].strip():
             existing.append("")
-        existing.append("# T+ onboarding — public derived keys (no secrets)")
+        existing.append("# Tplus onboarding — public identity fields (no secrets)")
         existing.extend(f"{k}={updates[k]}" for k in missing)
 
     path.write_text("\n".join(existing) + "\n")
@@ -174,56 +167,19 @@ def normalize_hexkey(value: str) -> str:
 
 
 def derive_identity(evm_private_key: str) -> dict[str, Any]:
-    """Derive the frontend-compatible T+ identity from an EVM private key.
+    from eth_account import Account
 
-    Returns only public material plus the in-memory ``User`` for auth. The
-    Ed25519 private seed is intentionally never returned or printed.
-    """
-    evm_private_key = normalize_hexkey(evm_private_key)
-    evm_account = Account.from_key(evm_private_key)
-    signed = Account.sign_message(encode_defunct(text=MASTER_KEY_MESSAGE), evm_private_key)
-
-    digest = hashlib.sha512(bytes(signed.signature)).digest()
-    ed25519_seed = digest[:32]
-    secp256k1_seed = digest[32:64]
-
-    tplus_user = User(private_key="0x" + ed25519_seed.hex())
-    secp_pub = keys.PrivateKey(secp256k1_seed).public_key.to_compressed_bytes()
-
+    wallet = Account.from_key(normalize_hexkey(evm_private_key))
+    signature = sign_master_key_message(wallet)
+    user = User.from_evm_account(wallet, signature=signature)
+    signer_key = recover_signer_key(signature)
     return {
-        "evm_address": evm_account.address,
-        "tplus_user": tplus_user,  # in-memory only
-        "tplus_public_key": tplus_user.public_key,  # bare hex == T+ account id
-        "frontend_secp256k1_public_key": "0x" + secp_pub.hex(),
-        "frontend_secp256k1_public_key_bytes": list(secp_pub),  # 33 compressed bytes
+        "evm_account": wallet,
+        "evm_address": wallet.address,
+        "tplus_user": user,
+        "tplus_public_key": user.public_key,
+        "frontend_secp256k1_public_key": "0x" + signer_key.hex(),
     }
-
-
-# --------------------------------------------------------------------------- #
-# /multisig/signers lookup
-# --------------------------------------------------------------------------- #
-def post_json(base_url: str, path: str, payload: Any) -> Any:
-    body = json.dumps(payload).encode("utf-8")
-    req = urllib.request.Request(  # noqa: S310 - scheme is operator-supplied TPLUS_API_BASE_URL
-        base_url.rstrip("/") + path, data=body, method="POST", headers=BROWSERISH_HEADERS
-    )
-    with urllib.request.urlopen(req, timeout=20) as response:  # noqa: S310
-        return json.load(response)
-
-
-def accounts_for_signer(base_url: str, secp_bytes: bytes) -> list[str]:
-    """POST /multisig/signers with the 33-byte compressed secp key; return the
-    T+ account public key(s) this signer controls."""
-    response = post_json(base_url, "/multisig/signers", {"Secp256k1": list(secp_bytes)})
-    if isinstance(response, dict):
-        accounts = response.get("accounts", response.get("master_keys", response.get("users", [])))
-    else:
-        accounts = response
-    return [str(a) for a in accounts] if isinstance(accounts, list) else []
-
-
-def _norm_pk(pubkey: str) -> str:
-    return pubkey.lower().removeprefix("0x")
 
 
 # --------------------------------------------------------------------------- #
@@ -243,58 +199,61 @@ def to_jsonable(obj: Any) -> Any:
     return obj
 
 
-def enrich_market_metadata(market: Any) -> Any:
-    rec = to_jsonable(market)
-    if not isinstance(rec, dict):
-        return rec
-
-    asset_metadata = asset_metadata_dict(rec.get("asset_id"))
-    if asset_metadata is None:
-        rec.setdefault("symbol", None)
-        rec.setdefault("asset_class", None)
-        rec.setdefault("representations", None)
-        return rec
-
-    rec.update(asset_metadata)
-    return rec
-
-
-async def inspect_account(base_url: str, user: User, trades_limit: int) -> dict[str, Any]:
-    """Read-only dump of everything useful about the account."""
-    client = OrderBookClient(
-        base_url=base_url, default_user=user, log_level=logging.WARNING, headers=BROWSERISH_HEADERS
-    )
+async def inspect_account(
+    base_url: str,
+    user: User,
+    trades_limit: int,
+    *,
+    market_data_url: str,
+    gateway: bool = False,
+) -> dict[str, Any]:
+    """Read account state from OMS and trade history from MDS."""
     out: dict[str, Any] = {}
 
     async def safe(name: str, coro: Any) -> None:
         try:
             out[name] = to_jsonable(await coro)
-        except Exception as err:  # noqa: BLE001 - resilient per-section dump
+        except Exception as err:  # noqa: BLE001 - report each unavailable section
             out[name] = {"error": f"{type(err).__name__}: {err}"}
 
-    try:
-        await safe("multisig_config", client.get_multisig_config(user=user))
-        await safe("inventory", client.get_user_inventory(user=user))
-        await safe("solvency", client.get_user_solvency(user=user))
-        await safe("margin", client.get_user_margin_info(include_positions=True, user=user))
-        await safe("positions", client.get_user_positions(user=user))
+    options = dict(default_user=user, log_level=logging.WARNING, headers=BROWSERISH_HEADERS)
+    async with AsyncExitStack() as stack:
+        if gateway:
+            api = await stack.enter_async_context(TplusApiClient(base_url, **options))
+            oms, mds = api.oms, api.mds
+        else:
+            oms = await stack.enter_async_context(OrderBookClient(base_url, **options))
+            mds = await stack.enter_async_context(MarketDataClient(market_data_url, **options))
+        await safe("multisig_config", oms.get_multisig_config())
+        await safe("inventory", oms.get_user_inventory())
+        await safe("solvency", oms.get_user_solvency())
+        await safe("margin", oms.get_user_margin_info(include_positions=True))
         try:
-            orders, _raw = await client.get_user_orders(user=user)
-            out["open_orders"] = to_jsonable(orders)
+            positions = await oms.get_user_positions_page(limit=1000)
+            out["positions"] = to_jsonable(positions.positions)
+            while positions.next_page is not None:
+                positions = await oms.get_user_positions_page(page=positions.next_page, limit=1000)
+                out["positions"].extend(to_jsonable(positions.positions))
+        except Exception as err:  # noqa: BLE001
+            out["positions"] = {"error": f"{type(err).__name__}: {err}"}
+        try:
+            page = 0
+            out["open_orders"] = []
+            while page is not None:
+                orders, raw = await oms.get_user_orders(page=page, limit=1000, open_only=True)
+                out["open_orders"].extend(to_jsonable(orders))
+                page = raw.get("next_page")
         except Exception as err:  # noqa: BLE001
             out["open_orders"] = {"error": f"{type(err).__name__}: {err}"}
-        await safe("recent_trades", client.get_user_trades(user=user, limit=trades_limit))
+        await safe("recent_trades", mds.get_user_trades(limit=trades_limit))
         try:
-            response = await client._request("GET", "/markets", requires_auth=False)
-            markets = response.get("markets") if isinstance(response, dict) else response
-            if isinstance(markets, list):
-                out["markets"] = [enrich_market_metadata(market) for market in markets]
-            else:
-                out["markets"] = to_jsonable(response)
+            markets = await oms.get_markets(limit=1000)
+            out["markets"] = [to_jsonable(market) for market in markets.markets]
+            while markets.next_page is not None:
+                markets = await oms.get_markets(page=markets.next_page, limit=1000)
+                out["markets"].extend(to_jsonable(market) for market in markets.markets)
         except Exception as err:  # noqa: BLE001
             out["markets"] = {"error": f"{type(err).__name__}: {err}"}
-    finally:
-        await client.close()
 
     return out
 
@@ -312,15 +271,16 @@ def print_account_summary(account: dict[str, Any]) -> None:
     if isinstance(cfg, dict) and "error" not in cfg:
         signers = cfg.get("signers")
         n_signers = len(signers) if isinstance(signers, list) else "?"
-        thresholds = {
-            k: cfg.get(k)
-            for k in ("master_weight", "low_threshold", "medium_threshold", "high_threshold")
-            if k in cfg
-        }
-        print(f"  multisig      : {n_signers} signer(s), thresholds={thresholds or 'n/a'}")
+        print(
+            f"  multisig      : {n_signers} signer(s), master_weight={cfg.get('master_weight')}, "
+            f"thresholds={cfg.get('thresholds', 'n/a')}"
+        )
     print(f"  positions     : {_count(account.get('positions'))}")
     print(f"  open_orders   : {_count(account.get('open_orders'))}")
-    print(f"  recent_trades : {_count(account.get('recent_trades'))}")
+    trades = account.get("recent_trades")
+    print(
+        f"  recent_trades : {_count(trades.get('trades', trades) if isinstance(trades, dict) else trades)}"
+    )
     markets = account.get("markets")
     print(f"  markets       : {_count(markets)}")
     if isinstance(markets, list):
@@ -328,7 +288,7 @@ def print_account_summary(account: dict[str, Any]) -> None:
             if not isinstance(market, dict):
                 continue
             asset_id = market.get("asset_id")
-            symbol = market.get("symbol") or "symbol unavailable"
+            symbol = (market.get("asset") or {}).get("symbol") or "symbol unavailable"
             price_decimals = market.get("book_price_decimals")
             quantity_decimals = market.get("book_quantity_decimals")
             print(
@@ -350,27 +310,28 @@ def emit(result: dict[str, Any]) -> None:
 
 
 def register_cli_account(user: User, alias: str) -> str:
-    """Import the derived Ed25519 key into the local `tplus` CLI keystore (encrypted).
-
-    Lets `tplus --tplus-account <alias> ...` authenticate as this account. The private
-    key is never printed. Skips (rather than hangs) when no keystore password is
-    available non-interactively.
-    """
+    """Import only a master key belonging to the resolved account."""
     from cryptography.hazmat.primitives.serialization import Encoding, NoEncryption, PrivateFormat
 
     from tplus.utils.user.manager import UserManager
 
+    if isinstance(user, EvmDelegatedUser):
+        raise ValueError(
+            "This wallet is an additional signer, not the account's Ed25519 master key. "
+            "Use resolve_evm_user in the SDK; the CLI keystore cannot represent this signer."
+        )
+    if not os.environ.get("TPLUS_PASSWORD") and not sys.stdin.isatty():
+        raise ValueError("Run CLI key import in your own terminal for the hidden password prompt.")
     mgr = UserManager()
     if alias in set(mgr.usernames):
-        return f"CLI account '{alias}' already exists — skipping import."
-    if not os.environ.get("TPLUS_PASSWORD") and not sys.stdin.isatty():
-        return (
-            f"Skipped CLI key import for '{alias}': set TPLUS_PASSWORD to import "
-            f"non-interactively, then re-run with --register-cli-account {alias}."
-        )
+        if mgr.load(alias).public_key != user.public_key:
+            raise ValueError(
+                f"CLI alias '{alias}' belongs to a different user; choose another alias."
+            )
+        return alias
     seed = user.sk.private_bytes(Encoding.Raw, PrivateFormat.Raw, NoEncryption())
-    mgr.add(alias, seed)  # encrypts to ~/.tplus/users/<alias>; uses TPLUS_PASSWORD or prompts
-    return f"Imported your T+ key into the CLI keystore as '{alias}'."
+    mgr.add(alias, seed)
+    return alias
 
 
 def _verify_client_api() -> None:
@@ -389,7 +350,7 @@ def _verify_client_api() -> None:
         )
 
 
-def main() -> None:
+async def main() -> None:
     args = parse_args()
     _verify_client_api()
     file_values = load_env_file(args.env_file)
@@ -398,134 +359,138 @@ def main() -> None:
         return (os.environ.get(name) or file_values.get(name) or "").strip()
 
     base_url = resolve(args.base_url_env)
-    evm_key = resolve(args.key_env)
-
-    result: dict[str, Any] = {
-        "status": None,
-        "env_file": str(args.env_file),
-        "key_env": args.key_env,
-        "base_url_env": args.base_url_env,
-    }
-
-    if not evm_key:
-        print(
-            f"No EVM private key found in {args.key_env} (checked {args.env_file} and the environment)."
-        )
-        print(f"\nAdd this line to {args.env_file} — a 0x-prefixed 32-byte hex EVM private key:")
-        print(f"  {args.key_env}=0x<your-evm-private-key>")
-        print("\nThis is the same wallet key the T+ frontend uses on login; the script derives")
-        print("your T+ keys from it. The key is never broadcast and never printed.")
-        result["status"] = "missing_key"
-        emit(result)
-        sys.exit(3)
-
+    result: dict[str, Any] = {"status": None, "env_file": str(args.env_file), "base_url": base_url}
     if not base_url:
-        print(
-            f"No T+ API base URL found in {args.base_url_env} (checked {args.env_file} and the environment)."
-        )
-        print(f"\nAdd this line to {args.env_file}:")
-        print(f"  {args.base_url_env}=https://<your-tplus-oms-host>")
         result["status"] = "missing_base_url"
+        print(f"Set {args.base_url_env} to the OMS or API gateway URL in {args.env_file}.")
         emit(result)
         sys.exit(4)
 
-    ident = derive_identity(evm_key)
-    result.update(
-        {
-            "evm_address": ident["evm_address"],
-            "tplus_public_key": ident["tplus_public_key"],
-            "frontend_secp256k1_public_key": ident["frontend_secp256k1_public_key"],
-            "base_url": base_url,
-        }
-    )
+    ident = None
+    try:
+        if args.tplus_account:
+            user = load_user(args.tplus_account)
+            result["account_mode"] = "local_master"
+            result["cli_account"] = args.tplus_account
+        else:
+            evm_key = resolve(args.key_env)
+            if not evm_key:
+                result["status"] = "missing_key"
+                print(
+                    f"Add {args.key_env} to {args.env_file} yourself, or use --tplus-account ALIAS."
+                )
+                print("Do not paste private keys into chat.")
+                emit(result)
+                sys.exit(3)
+            ident = derive_identity(evm_key)
+            user = ident["tplus_user"]
+            result["evm_address"] = ident["evm_address"]
+            result["derived_tplus_public_key"] = user.public_key
 
-    print("Derived your frontend-compatible T+ identity (no private keys shown):")
-    print(f"  evm_address                   = {ident['evm_address']}")
-    print(f"  tplus_public_key (account id) = {ident['tplus_public_key']}")
-    print(f"  frontend_secp256k1_public_key = {ident['frontend_secp256k1_public_key']}")
+        async with OrderBookClient(
+            base_url, headers=BROWSERISH_HEADERS, log_level=logging.WARNING
+        ) as oms:
+            if ident is not None:
+                user = await oms.resolve_evm_user(
+                    ident["evm_account"], account_public_key=args.account_public_key
+                )
+                if args.account_public_key and user.public_key != coerce_account_public_key(
+                    args.account_public_key
+                ):
+                    raise ValueError("The requested account was not found for this wallet.")
+                delegated = isinstance(user, EvmDelegatedUser)
+                result["account_mode"] = "evm_delegated" if delegated else "derived_master"
+                result["frontend_secp256k1_public_key"] = (
+                    "0x" + user.signer_key.hex()
+                    if delegated
+                    else ident["frontend_secp256k1_public_key"]
+                )
+            result["tplus_public_key"] = user.public_key
+            try:
+                await oms._request("GET", f"/nonce/{user.public_key}", requires_auth=False)
+                result["status"] = "existing_account"
+            except NotFoundError as err:
+                if err.code != "USER_NOT_FOUND" or isinstance(user, EvmDelegatedUser):
+                    raise
+                result["status"] = "no_account"
+    except ImportError as err:
+        raise SystemExit(
+            "Wallet onboarding needs eth-account and eth-keys: pip install eth-account eth-keys"
+        ) from err
+    except (httpx.HTTPError, TimeoutError, OSError, ValueError) as err:
+        result["status"] = "lookup_failed"
+        result["error"] = f"{type(err).__name__}: {err}"
+        print(f"Account lookup did not complete: {result['error']}")
+        print(
+            "Check the endpoint; if the wallet controls several accounts, use --account-public-key USER_ID."
+        )
+        emit(result)
+        sys.exit(5)
 
+    print(f"Tplus User ID (public): {user.public_key} ({result['account_mode']})")
     if args.register_cli_account:
         try:
-            print(register_cli_account(ident["tplus_user"], args.register_cli_account))
-            result["cli_account"] = args.register_cli_account
-        except Exception as err:  # noqa: BLE001
-            print(f"warning: CLI key import failed ({type(err).__name__}: {err})")
+            result["cli_account"] = register_cli_account(user, args.register_cli_account)
+            print(f"CLI alias '{result['cli_account']}' matches this User ID.")
+        except Exception as err:  # noqa: BLE001 - optional local import does not block inspection
+            result["cli_account_error"] = f"{type(err).__name__}: {err}"
+            print(f"CLI key import incomplete: {result['cli_account_error']}")
 
-    lookup_failed = False
-    try:
-        accts = accounts_for_signer(base_url, bytes(ident["frontend_secp256k1_public_key_bytes"]))
-    except (urllib.error.URLError, TimeoutError, ValueError, OSError) as err:
-        accts = []
-        lookup_failed = True
-        print(f"\nwarning: /multisig/signers lookup failed ({type(err).__name__}: {err}).")
-
-    exists = any(_norm_pk(a) == _norm_pk(ident["tplus_public_key"]) for a in accts)
-
-    if exists:
-        result["status"] = "existing_account"
-        print("\nThis key already controls a T+ account. Fetching account state...\n")
-        account = asyncio.run(inspect_account(base_url, ident["tplus_user"], args.trades_limit))
+    market_data_url = (
+        base_url
+        if args.gateway
+        else args.market_data_base_url
+        or resolve("TPLUS_MARKET_DATA_BASE_URL")
+        or _derive_market_data_base_url(base_url)
+    )
+    result["market_data_base_url"] = market_data_url
+    if result["status"] == "existing_account":
+        account = await inspect_account(
+            base_url, user, args.trades_limit, market_data_url=market_data_url, gateway=args.gateway
+        )
         result["account"] = account
         print_account_summary(account)
         print(
-            "\nNext: open reference/tpluspy-primer.md to start building scripts against this account."
-        )
-    elif lookup_failed:
-        result["status"] = "lookup_failed"
-        result["account"] = None
-        print(
-            "\nCould not verify whether this key has a T+ account — the lookup failed.\n"
-            f"Check that {args.base_url_env} ({base_url}) is reachable and correct, then re-run.\n"
-            "Not creating an account: a transient lookup failure can look like 'no account'."
+            "Continue with SKILL.md: Funding account transfer, readiness checks, then the approved quote drill."
         )
     else:
-        result["status"] = "no_account"
         result["account"] = None
-        print("\nNo T+ account is associated with this key yet.")
+        print(
+            "The selected User ID is not yet known to this deployment. A first deposit creates its state."
+        )
         if args.write_env:
-            try:
-                written = update_env_file(
-                    args.env_file,
-                    {
-                        PUBLIC_KEY_ENV: ident["tplus_public_key"],
-                        SIGNER_PUBKEY_ENV: ident["frontend_secp256k1_public_key"],
-                    },
-                )
-                print(
-                    f"Wrote public derived keys to {args.env_file}: {', '.join(written)} (no private keys written)."
-                )
-            except OSError as err:
-                print(
-                    f"warning: could not write {args.env_file} ({err}). Add these lines yourself:"
-                )
-                print(f"  {PUBLIC_KEY_ENV}={ident['tplus_public_key']}")
-                print(f"  {SIGNER_PUBKEY_ENV}={ident['frontend_secp256k1_public_key']}")
-        print("\nTo create a frontend-compatible account (on-chain USDC deposit on Arbitrum):")
-        print(
-            "  1) pip install web3, and fund your EVM address with USDC AND ETH (gas) on Arbitrum,"
-        )
-        print("     and have it allow-listed as a depositor (canDeposit) — see SKILL.md Step 3b.")
-        print(f"  2) Preview:  python {_CREATE_ACCOUNT}")
-        print(f"  3) Execute:  python {_CREATE_ACCOUNT} --execute")
-        print(f"  4) Re-run:   python {_THIS}   (to confirm the account is live)")
+            updates = {PUBLIC_KEY_ENV: user.public_key}
+            if ident is not None:
+                updates[SIGNER_PUBKEY_ENV] = result["frontend_secp256k1_public_key"]
+            update_env_file(args.env_file, updates)
+            print("Wrote public identity fields to the env file; no private key was written.")
+        if args.tplus_account:
+            print(
+                "Deposit to this exact User ID using the deposit guide; do not derive a replacement identity."
+            )
+        else:
+            print(f"Preview account creation: python {_CREATE_ACCOUNT} --env-file {args.env_file}")
+            print("Confirm chain, token, deposit contract and amount before adding --execute.")
 
-    if result["status"] in ("existing_account", "no_account"):
-        print(
-            "\nUse the `tplus` CLI against this deployment (run `pip install -e .` in the tpluspy\n"
-            "package to get the `tplus` command; otherwise use `python -m tplus._cli ...`):\n"
-            f"  export TPLUS_API_BASE_URL={base_url}   # the only URL the CLI needs (market-data derived: oms->mds)\n"
-            f"  python {_THIS} --register-cli-account   # one-time: import key into CLI keystore (encrypted)\n"
-            "  # no account needed: tplus params list | tplus markets depth <asset> | tplus markets klines <asset>\n"
-            "  # as your account:   tplus --tplus-account onboard balance | orders list | trades list | stream user-trades\n"
-            "See reference/tpluspy-primer.md for the full CLI + SDK cheatsheet."
-        )
-
+    if result.get("cli_account"):
+        alias = result["cli_account"]
+        print(f"CLI: export TPLUS_API_BASE_URL={base_url}")
+        print(f"     export TPLUS_ACCOUNT={alias}")
+        print(f"Verify: tplus accounts show {alias}")
+        print("Read: tplus balance | tplus orders list")
+        if args.gateway:
+            print(
+                "Use TplusApiClient.mds for trade history through the gateway, or configure a direct CLI MDS URL."
+            )
+        else:
+            print(f"     export TPLUS_MARKET_DATA_BASE_URL={market_data_url}")
+            print("History: tplus trades list")
     emit(result)
 
 
 if __name__ == "__main__":
     try:
-        main()
+        asyncio.run(main())
     except Exception as exc:  # noqa: BLE001
         print(f"error={type(exc).__name__}: {exc}", file=sys.stderr)
         raise

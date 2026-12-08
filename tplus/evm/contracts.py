@@ -19,6 +19,7 @@ from tplus.evm.governance import (
     OperationScheduled,
     align_params,
     apply_operation,
+    build_attestation_claims,
     build_attestation_packet,
     build_delay_change,
     build_mock_quote,
@@ -1406,6 +1407,7 @@ class CredentialManager(TPlusContract):
     def attest(
         self,
         raw_quote: bytes,
+        claims: bytes,
         operator: "OperatorKey",
         *,
         sender: Any,
@@ -1421,7 +1423,13 @@ class CredentialManager(TPlusContract):
             bytes(self.contract.domainSeparator()), raw_quote, sequence, operator
         )
         receipt = self.contract.submitNodeAttestationOnChain(
-            raw_quote, tcb_evaluation_number, sequence, signature, sender=sender, **tx_kwargs
+            raw_quote,
+            claims,
+            tcb_evaluation_number,
+            sequence,
+            signature,
+            sender=sender,
+            **tx_kwargs,
         )
         return bytes(OperationScheduled.from_receipt(receipt, self.contract, self.backend).op_id)
 
@@ -1469,6 +1477,7 @@ class CredentialManager(TPlusContract):
         signer_key: "AddressType",
         *,
         sender: Any,
+        runtime_public_key: bytes | None = None,
         **tx_kwargs,
     ) -> bool:
         """Attest `signer_key` for `operator` over a mock quote unless it holds; whether it did."""
@@ -1476,9 +1485,18 @@ class CredentialManager(TPlusContract):
         if self.get_attested_key(operator.address) == to_checksum_address(signer_key):
             return False
 
-        op_id = self.attest(
-            build_mock_quote(signer_key, operator.address), operator, sender=sender, **tx_kwargs
+        if runtime_public_key is None:
+            if to_checksum_address(signer_key) != operator.address:
+                raise ValueError(
+                    "runtime_public_key is required for a signer distinct from the operator"
+                )
+            runtime_public_key = operator.public_key
+        if compute_operator_address(runtime_public_key) != to_checksum_address(signer_key):
+            raise ValueError("runtime public key does not derive signer address")
+        claims = build_attestation_claims(
+            runtime_public_key, operator.address, tuple(self.contract.getRootManager())
         )
+        op_id = self.attest(build_mock_quote(claims), claims, operator, sender=sender, **tx_kwargs)
         self.execute_key_rotation(op_id, operator.address, signer_key, sender=sender, **tx_kwargs)
         return True
 
@@ -1489,13 +1507,16 @@ class CredentialManager(TPlusContract):
         signer_key: "AddressType",
         *,
         sender: Any,
+        runtime_public_key: bytes | None = None,
         **tx_kwargs,
     ):
         """Attest `signer_key` for `operator` over a mock quote unless it holds, then sync `vault`."""
         if isinstance(vault, DepositVault):
             vault = vault.chain_address
 
-        self.attest_signer(operator, signer_key, sender=sender, **tx_kwargs)
+        self.attest_signer(
+            operator, signer_key, sender=sender, runtime_public_key=runtime_public_key, **tx_kwargs
+        )
         return self.sync_vault_governance_snapshot(vault.chain_id, sender=sender, **tx_kwargs)
 
     def get_vaults(self) -> "list[DepositVault]":
@@ -1521,7 +1542,7 @@ class MeasurementProfile(NamedTuple):
     """Mirror of `MeasurementProfileRegistry.Profile`: one service kind's TDX measurements."""
 
     mrtd: bytes
-    """The first 32 bytes of the expected MRTD; zero means no profile is in force."""
+    """The first 32 bytes of the expected MRTD; must be nonzero."""
 
     rtmr0: bytes
     """The first 32 bytes of the expected RTMR0; zero means not checked."""
@@ -1581,7 +1602,7 @@ class MeasurementProfileRegistry(TPlusContract):
         sender: Any,
         **tx_kwargs,
     ) -> OperationScheduled:
-        """Schedule the approved measurements of `kind`, replacing its current ones."""
+        """Replace the approved measurements of `kind`. An empty list removes every profile."""
         op_type = bytes(self.contract.profileOpType(kind))
         params = encode(
             *align_params(
@@ -1643,6 +1664,7 @@ def build_credential_manager_initialization(
         registry,
         withdrawal_quorum,
         CANONICAL_MANAGER_ROLE,
+        (0, 0, bytes(32)),
         tuple((0, 0) for _ in range(count_credential_manager_op_types(initialize_abi))),
     )
     return encode_initialization(initialize_abi, [params])

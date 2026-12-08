@@ -3,7 +3,7 @@ import contextlib
 import json
 import time
 import uuid
-from collections.abc import AsyncIterator, Callable, Mapping
+from collections.abc import AsyncIterator, Callable, Iterable, Mapping
 from decimal import Decimal
 from functools import cached_property
 from typing import TYPE_CHECKING, Any
@@ -78,6 +78,7 @@ from tplus.model.position import (
 from tplus.model.replace_order import ReplaceOrderRequestPayload
 from tplus.model.representation_rate import RepresentationPreviewResponse
 from tplus.model.settlement import TxSettlementRequest
+from tplus.model.stream import StreamEvent
 from tplus.model.sub_account import RenameSubAccountResponse
 from tplus.model.sync_book import CreateSyncBookResponse
 from tplus.model.sync_fill import SyncFillEvent, parse_sync_fill_event
@@ -105,6 +106,7 @@ from tplus.model.user_solvency import (
 from tplus.model.withdrawal import CancelTransferRequest
 from tplus.types import UserType
 from tplus.utils.amend_order import create_amend_order_ob_request_payload
+from tplus.utils.decimals import to_inventory_units
 from tplus.utils.limit_order import (
     create_limit_order_ob_request_payload,
     create_sync_quote_order_ob_request_payload,
@@ -126,6 +128,7 @@ CONTROL_WS_MAX_ATTEMPTS = 5
 # permission refusal: neither gets better with more attempts.
 CONTROL_WS_MAX_ATTEMPTS_BY_STATUS = {401: 1, 403: 1}
 CONTROL_WS_PROTOCOL = "tplus.ws.v1"
+_STREAM_EVENT_QUEUE_CAPACITY = 1024
 CONTROL_WS_ERROR_STATUS = {
     "RATE_LIMITED": 429,
     "SERVER_BUSY": 503,
@@ -180,11 +183,15 @@ class OrderBookClient(AuthenticatedClient):
     Order prices, trigger prices and quantities: a ``Decimal`` is in whole units
     (``Decimal("105400.25")`` quote per base unit, ``Decimal("0.15")`` base units) and is scaled
     by the market's ``book_price_decimals`` or ``book_quantity_decimals``. Any other type, or a
-    value that does not scale to a whole ``u64``, raises :class:`~tplus.exceptions.OrderScaleError`.
+    value that does not scale to a whole ``u64``, raises :class:`~tplus.exceptions.ScaleError`.
     To send book units, build the request yourself and pass it to :meth:`send_order`.
     :class:`~tplus.model.order_trigger.TriggerAbove` and ``TriggerBelow`` take only a ``Decimal``
     or an ``int``. An ``int`` trigger price is book units for a prebuilt request, and these methods
     refuse it.
+
+    Transfer and token liability repayment amounts are a ``Decimal`` in whole units, scaled to
+    inventory units (``10**18``). Any other type, or a value that does not scale to a whole
+    ``u256``, raises :class:`~tplus.exceptions.ScaleError`.
 
     Extra keyword-arguments for the underlying ``websockets.connect`` call can
     be supplied via *websocket_kwargs*; this lets tests tweak
@@ -196,6 +203,7 @@ class OrderBookClient(AuthenticatedClient):
         base_url: str = "http://localhost:3032",
         *,
         use_ws_control: bool = False,
+        use_ws_stream: bool = False,
         **kwargs,
     ) -> None:
         super().__init__(base_url, **kwargs)
@@ -204,7 +212,18 @@ class OrderBookClient(AuthenticatedClient):
         # When True, create/replace/cancel are sent via WS /control instead of HTTP
         if not isinstance(use_ws_control, bool):
             raise TypeError("use_ws_control must be a bool")
-        self._use_ws_control: bool = use_ws_control
+        if not isinstance(use_ws_stream, bool):
+            raise TypeError("use_ws_stream must be a bool")
+        # `/stream` carries the control channel too, so it replaces the `/control` socket.
+        self._use_ws_stream: bool = use_ws_stream
+        self._use_ws_control: bool = use_ws_control or use_ws_stream
+        self._control_ws_path: str = "/stream" if use_ws_stream else "/control"
+        # Events off `/stream`, then the error that ended the connection.
+        self._stream_events: asyncio.Queue[StreamEvent | Exception] = asyncio.Queue(
+            maxsize=_STREAM_EVENT_QUEUE_CAPACITY
+        )
+        self._subscribed_stream_events: asyncio.Queue[StreamEvent | Exception] | None = None
+        self._stream_events_active = False
         # WS control connection state
         self._control_ws: websockets.WebSocketClientProtocol | None = None
         self._control_ws_task: asyncio.Task | None = None
@@ -839,26 +858,17 @@ class OrderBookClient(AuthenticatedClient):
         await self._ensure_control_ws()
         if not self._control_ws:
             raise RuntimeError("WS control not connected")
-
         request_id = request_id or uuid.uuid4().hex
-        key = f"ack:{request_id}"
-        fut: asyncio.Future = asyncio.get_running_loop().create_future()
-        self._pending_control[key] = fut
         self._control_responses[request_id] = []
         while len(self._control_responses) > _CONTROL_HISTORY_LIMIT:
             self._control_responses.pop(next(iter(self._control_responses)))
         try:
-            await self._control_ws.send(
-                encode_control_frame(request_id, {"BatchCancelRequest": request})
+            ack = await self._control_ws_send_ack(
+                {"BatchCancelRequest": request}, request_id=request_id, timeout=timeout
             )
-            ack = await asyncio.wait_for(fut, timeout=timeout)
         except BaseException:
             self._control_responses.pop(request_id, None)
             raise
-        finally:
-            self._pending_control.pop(key, None)
-            if not fut.done():
-                fut.cancel()
         status = ack.get("request", {}).get("status") if isinstance(ack, dict) else None
         return BatchCancelSubmission(request_id=request_id, status=str(status))
 
@@ -1282,14 +1292,19 @@ class OrderBookClient(AuthenticatedClient):
         async with self._control_ws_lock:
             if self._control_ws and not getattr(self._control_ws, "closed", False):
                 return
+            # Finish the old connection's cleanup before starting another reader.
+            if self._control_ws_task is not None:
+                await self._control_ws_task
             attempt = 0
             delay = 0.5
             while True:
                 try:
                     websocket_cm = await self._open_ws(
-                        "/control", ws_kwargs={"subprotocols": [CONTROL_WS_PROTOCOL]}
+                        self._control_ws_path, ws_kwargs={"subprotocols": [CONTROL_WS_PROTOCOL]}
                     )
                     self._control_ws = await websocket_cm.__aenter__()  # type: ignore[attr-defined]
+                    if self._use_ws_stream:
+                        self._stream_events = asyncio.Queue(maxsize=_STREAM_EVENT_QUEUE_CAPACITY)
                     callback = self._on_control_state
                     if callback is not None:
                         try:
@@ -1314,6 +1329,8 @@ class OrderBookClient(AuthenticatedClient):
                     delay = min(delay * 2, 5.0)
 
     async def _control_ws_reader(self) -> None:
+        stream_error: Exception | None = None
+        stream_events = self._stream_events
         try:
             ws = self._control_ws
             if ws is None:
@@ -1324,11 +1341,28 @@ class OrderBookClient(AuthenticatedClient):
                     if frame.is_heartbeat:
                         continue
 
+                    if (
+                        self._use_ws_stream
+                        and frame.request_id is None
+                        and frame.error is not None
+                        and (
+                            frame.channel not in (None, "control")
+                            or frame.error.get("code") == "RESYNC_REQUIRED"
+                        )
+                    ):
+                        stream_error = self._control_ws_error(frame.error)
+                        break
+
+                    if frame.type == "event" and frame.channel not in (None, "control"):
+                        stream_events.put_nowait(StreamEvent.model_validate(frame.model_dump()))
+                        continue
+
                     # A bulk cancel is answered by its ack alone, so the ack completes
                     # that request; every other ack precedes the response its request
                     # awaits and is skipped.
                     if frame.is_ack:
-                        self._resolve_ack(frame)
+                        if self._resolve_ack(frame) and frame.channel == "stream":
+                            self._subscribed_stream_events = stream_events
                         continue
 
                     # Admission errors are raised before any order response exists,
@@ -1343,9 +1377,16 @@ class OrderBookClient(AuthenticatedClient):
                     payload = frame.order_payload
                     if payload is not None and not self._resolve_order(frame.request_id, payload):
                         self._collect_response(frame.request_id, payload)
+                except asyncio.QueueFull as err:
+                    stream_error = ConnectionError(
+                        "The /stream consumer fell behind; resync required"
+                    )
+                    raise stream_error from err
                 except Exception as err:
                     # Ignore malformed messages; futures will timeout
                     self.logger.debug(f"Control WS reader parse error: {err}")
+            if stream_error is not None:
+                raise stream_error
         except Exception as e:
             # Fail all pending futures on connection drop
             for _, fut in list(self._pending_control.items()):
@@ -1366,6 +1407,13 @@ class OrderBookClient(AuthenticatedClient):
                 pass
             self._control_ws = None
             self._control_ws_task = None
+            if self._use_ws_stream:
+                # Subscriptions end with the socket: the consumer must subscribe again.
+                if stream_events.full():
+                    stream_events.get_nowait()
+                stream_events.put_nowait(
+                    stream_error or ConnectionError("The /stream connection closed")
+                )
             callback = self._on_control_state
             if callback is not None:
                 try:
@@ -1501,6 +1549,83 @@ class OrderBookClient(AuthenticatedClient):
             self._pending_control.pop(key, None)
             if not fut.done():
                 fut.cancel()
+
+    async def subscribe_stream(self, channels: Iterable[str], *, timeout: float = 5.0) -> list[str]:
+        """Start receiving *channels* (see ``STREAM_CHANNELS``) on the ``/stream`` WebSocket.
+
+        Needs ``use_ws_stream=True``. Returns every channel subscribed once the request is
+        applied. An unknown channel, or ``intent`` for a user who is not a market maker,
+        refuses the whole request. Read the events with :meth:`stream_events`.
+        """
+        return await self._stream_subscription("subscribe", channels, timeout)
+
+    async def unsubscribe_stream(
+        self, channels: Iterable[str], *, timeout: float = 5.0
+    ) -> list[str]:
+        """Stop receiving *channels* on ``/stream``; returns the channels still subscribed."""
+        return await self._stream_subscription("unsubscribe", channels, timeout)
+
+    async def _stream_subscription(
+        self, action: str, channels: Iterable[str], timeout: float
+    ) -> list[str]:
+        if not self._use_ws_stream:
+            raise RuntimeError("Stream subscriptions need use_ws_stream=True")
+        data = await self._control_ws_send_ack(
+            {action: {"channels": list(channels)}}, timeout=timeout
+        )
+        return list(data["subscriptions"])
+
+    async def _control_ws_send_ack(
+        self,
+        payload: dict[str, Any],
+        *,
+        request_id: str | None = None,
+        timeout: float = 5.0,
+    ) -> dict[str, Any]:
+        await self._ensure_control_ws()
+        if not self._control_ws:
+            raise RuntimeError("WS control not connected")
+        fut: asyncio.Future = asyncio.get_running_loop().create_future()
+        request_id = request_id or uuid.uuid4().hex
+        key = f"ack:{request_id}"
+        self._pending_control[key] = fut
+        try:
+            await self._control_ws.send(encode_control_frame(request_id, payload))
+            return await asyncio.wait_for(fut, timeout=timeout)
+        finally:
+            self._pending_control.pop(key, None)
+            if not fut.done():
+                fut.cancel()
+
+    async def stream_events(self) -> AsyncIterator[StreamEvent]:
+        """Yield the events of the channels subscribed with :meth:`subscribe_stream`.
+
+        One iterator may be active per client; close it before starting another.
+        Raises ``ConnectionError`` on disconnect or when its bounded queue fills,
+        or the server's ``OmsError`` when it requires a resync. Its subscriptions
+        are gone: re-fetch REST state and subscribe again.
+        Reads stay with the connection that acknowledged the latest subscription request,
+        even if it closed before iteration began. Subscribe again after reconnecting.
+        """
+        if not self._use_ws_stream:
+            raise RuntimeError("Stream events need use_ws_stream=True")
+        if self._stream_events_active:
+            raise RuntimeError("Only one stream_events iterator may be active per client")
+        self._stream_events_active = True
+        try:
+            events = self._subscribed_stream_events
+            if events is None:
+                await self._ensure_control_ws()
+                events = self._stream_events
+            while True:
+                event = await events.get()
+                if isinstance(event, Exception):
+                    if self._subscribed_stream_events is events:
+                        self._subscribed_stream_events = None
+                    raise event
+                yield event
+        finally:
+            self._stream_events_active = False
 
     async def _control_ws_send_batch(
         self, request: BatchCreateOrderRequest, *, timeout: float = 15.0
@@ -2152,17 +2277,18 @@ class OrderBookClient(AuthenticatedClient):
         source_index: int,
         target_index: int,
         transfer_asset: AssetIdentifier,
-        transfer_amount: int,
+        transfer_amount: Decimal,
         target_account_type: TradingAccountKind | None = None,
         nonce: int | None = None,
         user: "UserLike | None" = None,
     ) -> dict[str, Any]:
+        """Move ``transfer_amount``, a ``Decimal`` in whole units, between two sub-accounts."""
         user = self._resolve_user(user=user)
         payload = self._build_transfer_request(
             source_index,
             target_index,
             transfer_asset,
-            transfer_amount,
+            to_inventory_units(transfer_amount, "transfer_amount"),
             target_account_type,
             nonce=nonce,
             user=user,
@@ -2209,13 +2335,13 @@ class OrderBookClient(AuthenticatedClient):
         self,
         source_index: int,
         token: str,
-        amount: int,
+        amount: Decimal,
         nonce: int | None = None,
         user: "UserLike | None" = None,
     ) -> dict[str, Any]:
-        """Repay funding token liability using a funding or trading token balance, in inventory units."""
+        """Repay funding token liability of ``amount``, a ``Decimal`` in whole units."""
         payload = self._build_token_liability_repayment(
-            source_index, token, amount, nonce=nonce, user=user
+            source_index, token, to_inventory_units(amount, "amount"), nonce=nonce, user=user
         )
         return await self._post("/account/transfer/token-liability-repayment", json_data=payload)
 

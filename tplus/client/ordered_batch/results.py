@@ -6,7 +6,7 @@ from pydantic import BaseModel
 
 from tplus.client.ordered_batch.actions import ORDER_TARGETING_ACTIONS, RequestAction
 from tplus.client.ordered_batch.report import ActionOutcome, ActionResult
-from tplus.exceptions import OmsError, OrderScaleError
+from tplus.exceptions import OmsError, ScaleError
 from tplus.model.batch_order import BatchCancelResponse, CancelAllOrdersResponse
 from tplus.model.order import (
     OperationStatus,
@@ -30,7 +30,7 @@ class StepIdentity(BaseModel):
     order_id: str | None = None
     revision: int | None = None
     nonce: int | None = None
-    amount: int | None = None
+    amount: Decimal | None = None
 
     @classmethod
     def before_preparation(cls, action: RequestAction) -> "StepIdentity":
@@ -149,7 +149,7 @@ def preparation_failure(identity: StepIdentity, err: Exception) -> ActionResult:
 
 def failure_result(identity: StepIdentity, err: Exception) -> ActionResult:
     """The step's result when preparing or sending its request raised ``err``."""
-    if isinstance(err, OrderScaleError):
+    if isinstance(err, ScaleError):
         return preparation_failure(identity, err)
 
     return identity.result(classify_error(err), describe_error(err))

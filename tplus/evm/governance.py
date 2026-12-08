@@ -451,9 +451,32 @@ def build_attestation_packet(
     return digest, operator.sign_digest(digest)
 
 
-def build_mock_quote(signer_key: str, operator: str) -> bytes:
-    """A quote a manager with no verifier reads as its report data: the signer key, then the operator."""
-    return to_canonical_address(signer_key) + to_canonical_address(operator)
+def build_attestation_claims(runtime_public_key: bytes, operator: str, root: tuple) -> bytes:
+    runtime_public_key = decode_public_key(runtime_public_key.hex())
+    routing_id, vm_id, manager = root
+    manager = bytes(manager)
+    if (
+        len(manager) != 32
+        or not any(manager)
+        or not vm_id
+        or (routing_id == 0 and any(manager[20:]))
+    ):
+        raise ValueError("invalid attestation root manager")
+    return (
+        bytes(5)
+        + runtime_public_key
+        + to_canonical_address(operator)
+        + int(routing_id).to_bytes(1, "big")
+        + int(vm_id).to_bytes(8, "big")
+        + manager
+        + bytes(32)
+    )
+
+
+def build_mock_quote(claims: bytes) -> bytes:
+    if len(claims) != 162:
+        raise ValueError("attestation claims must be 162 bytes")
+    return keccak(claims) + bytes(32)
 
 
 def encode_low_s_signature(recovery_id: int, r_bytes: bytes, s_bytes: bytes) -> bytes:

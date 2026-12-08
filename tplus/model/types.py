@@ -14,6 +14,7 @@ from tplus.model.registry_asset import RegistryChainId
 from tplus.utils.serializers import hex_serialize_no_prefix
 
 U64_MAX = (1 << 64) - 1
+U256_MAX = (1 << 256) - 1
 
 
 def parse_int_or_prefixed_hex(value: Any) -> Any:
@@ -37,7 +38,7 @@ NonNegativeInt = Annotated[PydanticNonNegativeInt, BeforeValidator(parse_int_or_
 def refuse_number(value: Any) -> Any:
     """Refuse an ``int`` or ``float``, the form a JSON number arrives in."""
     if isinstance(value, int | float):
-        raise ValueError("Write prices and quantities as a Decimal, or as a string in JSON")
+        raise ValueError("Write whole units as a Decimal, or as a string in JSON")
 
     return value
 

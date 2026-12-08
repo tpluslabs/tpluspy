@@ -3,13 +3,15 @@ from decimal import Context, Decimal, localcontext
 import pytest
 
 from tplus.constants import CLEARING_ENGINE_DECIMALS
-from tplus.exceptions import OrderScaleError
-from tplus.model.types import U64_MAX
+from tplus.exceptions import ScaleError
+from tplus.model.types import U64_MAX, U256_MAX
 from tplus.utils.decimals import (
     convert_decimals,
+    from_inventory_units,
     to_book_units,
     to_chain_decimals,
     to_inventory_decimals,
+    to_inventory_units,
 )
 
 
@@ -114,14 +116,14 @@ def test_to_book_units_scales_by_decimals(value, decimals, expected):
     ],
 )
 def test_to_book_units_refuses_unscalable_values(value, decimals, error_match):
-    with pytest.raises(OrderScaleError, match=error_match) as error:
+    with pytest.raises(ScaleError, match=error_match) as error:
         to_book_units(value, decimals, "quantity")
 
     assert error.value.field == "quantity"
 
 
 def test_to_book_units_refuses_fraction_under_low_caller_precision():
-    with localcontext(Context(prec=6)), pytest.raises(OrderScaleError, match="not a whole number"):
+    with localcontext(Context(prec=6)), pytest.raises(ScaleError, match="not a whole number"):
         to_book_units(Decimal("105400.255"), 2, "price")
 
 
@@ -129,3 +131,22 @@ def test_to_book_units_refuses_fraction_under_low_caller_precision():
 def test_to_book_units_round_trips_every_unit_count(decimals):
     for units in (0, 1, 9, 10, 123_456_789, U64_MAX):
         assert to_book_units(Decimal(units).scaleb(-decimals), decimals, "quantity") == units
+
+
+def test_to_inventory_units_round_trips_from_inventory_units():
+    for units in (0, 1, 15 * 10**17, 123_456_789 * 10**30, U256_MAX):
+        assert to_inventory_units(from_inventory_units(units), "amount") == units
+
+
+@pytest.mark.parametrize(
+    ("value", "error_match"),
+    (
+        pytest.param(10**18, "must be a Decimal in whole units$", id="int"),
+        pytest.param(Decimal(f"{U256_MAX + 1}E-18"), "does not fit u256", id="past-u256-max"),
+    ),
+)
+def test_to_inventory_units_refuses_unscalable_values(value, error_match):
+    with pytest.raises(ScaleError, match=error_match) as error:
+        to_inventory_units(value, "amount")
+
+    assert error.value.field == "amount"

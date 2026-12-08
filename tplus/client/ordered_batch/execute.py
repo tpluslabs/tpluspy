@@ -1,5 +1,6 @@
 import time
 from collections.abc import Sequence
+from decimal import Decimal
 from typing import TYPE_CHECKING
 
 import anyio
@@ -41,6 +42,7 @@ from tplus.model.asset_identifier import AssetIdentifier
 from tplus.model.order import OrderOperationResponse
 from tplus.model.order_id import generate_order_id
 from tplus.model.transfer import TransferSubAccountResponse
+from tplus.utils.decimals import from_inventory_units
 
 if TYPE_CHECKING:
     from tplus.client.orderbook import OrderBookClient
@@ -257,13 +259,14 @@ class OrderedBatchRun(CancelAllRun):
         )
         return transfer_result(TransferSubAccountResponse.model_validate(response), identity)
 
-    async def resolve_transfer_amount(self, action: Transfer) -> int:
-        if isinstance(action.amount, int):
+    async def resolve_transfer_amount(self, action: Transfer) -> Decimal:
+        if isinstance(action.amount, Decimal):
             return action.amount
 
-        return await FullBalanceReader(self.client).read(
+        full_balance = await FullBalanceReader(self.client).read(
             action.source_index, action.target_index, action.asset
         )
+        return from_inventory_units(full_balance)
 
 
 def build_unexecuted_result(

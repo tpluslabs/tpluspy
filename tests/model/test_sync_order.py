@@ -6,6 +6,7 @@ from pydantic import ValidationError
 
 from tplus.model.asset_identifier import AssetIdentifier
 from tplus.model.order import Order, Side, TradeTarget
+from tplus.model.stream import StreamEvent
 from tplus.model.sync_fill import (
     SyncFillFailure,
     SyncSettlementApproved,
@@ -88,6 +89,8 @@ def test_parse_sync_fill_events():
         },
         "timestamp_ns": 1,
     }
+    on_stream = {"type": "event", "channel": "pending-fills", "data": approved}
+    assert isinstance(parse_sync_fill_event(on_stream), SyncSettlementApproved)
     event = parse_sync_fill_event(approved)
     assert isinstance(event, SyncSettlementApproved)
     assert event.amount_in == 100_000_000
@@ -121,6 +124,13 @@ def test_parse_sync_fill_failure():
         {"type": "event", "channel": "sync-fill-failed", "data": taker_view}
     )
     assert isinstance(enveloped, SyncFillFailure)
+
+    # `/stream` names both kinds `pending-fills`, so the reason decides there too.
+    on_stream = {"type": "event", "channel": "pending-fills", "data": taker_view}
+    assert isinstance(parse_sync_fill_event(on_stream), SyncFillFailure)
+    assert isinstance(
+        StreamEvent(channel="pending-fills", data=taker_view).parse(), SyncFillFailure
+    )
 
     # The maker's own view of the same fill names its quotes, not the taker's order.
     maker_view = parse_sync_fill_event(

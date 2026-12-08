@@ -99,11 +99,11 @@ tplus orders place --asset <asset_id> --side sell --type market --quantity 1.5
 tplus orders cancel <order_id> --asset <asset_id>
 tplus orders replace <order_id> --asset <asset_id> --price 1050.5 --quantity 0.6
 tplus orders list [--asset <asset_id>] [--open-only]
-tplus orders transfer --source N --target N --asset <asset_id> --amount N
+tplus orders transfer --source N --target N --asset <asset_id> --amount 1.5
 tplus orders clear --account N --asset <asset_id>
 ```
 
-Order prices and quantities are in whole units, like the library takes them.
+Order prices, quantities and transfer amounts are in whole units, like the library takes them.
 
 ## `tplus batch`
 
