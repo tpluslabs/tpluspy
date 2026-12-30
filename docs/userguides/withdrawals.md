@@ -72,8 +72,27 @@ for row in rows:
     print(row)  # awaiting_signature or approved, grouped by signed payload
 ```
 
+Withdrawals execute in nonce order. The vault accepts any nonce at or above its
+withdrawal count and then moves the count past it, so executing a higher nonce
+makes every lower queued one unusable until it expires. `then_execute=True`
+therefore executes each lower queued withdrawal first, as soon as it is approved,
+and waits for the ones still awaiting signatures. An approval is passed over only
+once the chain's latest block is past its expiry.
+
+Without a `nonce`, `init_withdrawal` starts at the vault's withdrawal count. The
+clearing engine refuses a nonce below the next one it hands out as stale, which
+happens while an earlier withdrawal is still queued; `init_withdrawal` then moves to
+the lowest accepted nonce, which the refusal carries as `details.next_nonce`. A stale
+nonce the caller chose is raised as is.
+
+When the clearing engine does not answer in time, `WithdrawalManager.init_withdrawal`
+raises `TimeoutError` and executes nothing; `WithdrawalClient.init_withdrawal` raises
+`OmsError` with code `TIMEOUT_UNKNOWN_STATE`. A reply that neither confirms nor
+refuses the withdrawal raises `UnreadableWithdrawalReplyError`, and it may exist too.
+
 A timeout after submission does not mean the withdrawal failed. Check its
-status before submitting another. A successful subscription frame must have nonempty channels
+status before submitting another, or call `execute_approved_withdrawals()` to
+execute every approved withdrawal, lowest nonce first. A successful subscription frame must have nonempty channels
 and no errors; a rejected frame does not authorize initialization.
 
 ## 3. Cancel a transfer remainder
@@ -89,9 +108,9 @@ await oms.cancel_transfer(request)
 
 `await oms.get_queued_transfers(user.public_key)` reads delayed/fillable transfer intents.
 Cancellation retains prior fills and ends only the unfilled remainder. Transfers
-do not expire. Chain withdrawal approval expiry instead requires an on-chain
-non-execution check before token locks are released; the account-events stream
-then carries a `WithdrawalExpired` event for that withdrawal.
+do not expire. An expired chain withdrawal approval releases its token lock once
+the chain shows the withdrawal was not executed by its deadline; the account-events
+stream then carries a `WithdrawalExpired` event for that withdrawal.
 
 ## On-chain replay (EVM)
 

@@ -15,6 +15,10 @@ class OrderBook(BaseModel):
     sequence_number: int = 0
     # The depth may not reflect the book, until a snapshot or diff comes without the flag.
     stale: bool = False
+    # When the orderbook last changed a level of the book this depth describes, on the
+    # orderbook's clock, since the Unix epoch. None while no book is held.
+    timestamp_ns: int | None = None
+    timestamp_ms: int | None = None
 
 
 # Model for WebSocket Depth Stream Diff updates
@@ -28,6 +32,10 @@ class OrderBookDiff(BaseModel):
     # The depth this diff builds may not reflect the book, until a diff comes without the flag:
     # an ordinary one after the orderbook's next full book, or a reset.
     stale: bool = False
+    # When the orderbook last changed a level of the book the depth describes with this diff,
+    # on the orderbook's clock, since the Unix epoch. A diff with no levels repeats the last time.
+    timestamp_ns: int | None = None
+    timestamp_ms: int | None = None
 
 
 class DepthTop(BaseModel):
@@ -38,6 +46,10 @@ class DepthTop(BaseModel):
     best_ask: BookLevel | None = None
     timestamp_ns: int
     timestamp_ms: int
+    # When the orderbook last changed a level of the book this top is read from, on the
+    # orderbook's clock, since the Unix epoch. None while no book is held.
+    book_timestamp_ns: int | None = None
+    book_timestamp_ms: int | None = None
 
 
 # Model for individual Price Level Updates (Potentially for a different stream?)

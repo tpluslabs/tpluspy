@@ -100,6 +100,11 @@ class EVMBackend(ABC):
     def pending_timestamp(self) -> int:
         """A timestamp usable for ``validUntil``-style fields."""
 
+    @property
+    @abstractmethod
+    def latest_timestamp(self) -> int:
+        """The latest block's timestamp; no later block is stamped earlier."""
+
     @abstractmethod
     def get_storage(self, address: str, slot: int) -> bytes:
         """Read a 32-byte storage slot from ``address``."""

@@ -65,6 +65,13 @@ def op_id_option(**kwargs) -> Callable:
     return click.option("--op-id", "op_id", callback=_parse_op_id, **kwargs)
 
 
+def chain_id_option(evm: bool = False, **kwargs) -> Callable:
+    kwargs.setdefault("required", True)
+    kwargs.setdefault("help", "EVM chain ID." if evm else "The chain's VM ID.")
+    names = ("--vm-id", "--chain-id") if evm else ("--vm-id",)
+    return click.option(*names, "chain_id", type=int, **kwargs)
+
+
 def _parse_op_id(ctx: click.Context, param: click.Parameter, value: str | None) -> bytes | None:
     return None if value is None else bytes(HexBytes32(value))
 
@@ -181,7 +188,7 @@ def asset_data_options() -> Callable:
             (
                 click.argument("index", type=int),
                 click.argument("asset_address"),
-                click.option("--chain-id", "chain_id", type=int, required=True),
+                chain_id_option(evm=True),
                 click.option("--admission-cap", "admission_cap", type=int, required=True),
                 click.option("--admission-cap-1hr", "admission_cap_1hr", type=int, required=True),
                 click.option("--min-weight", "min_weight", type=int, required=True),

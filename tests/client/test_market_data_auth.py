@@ -7,6 +7,8 @@ import pytest
 from tplus.client import MarketDataClient
 from tplus.client.auth import AuthenticatedClient
 from tplus.model.asset_identifier import AssetIdentifier
+from tplus.model.klines import Interval
+from tplus.model.ticker import TickerPriceState
 from tplus.utils.user import User
 
 
@@ -174,3 +176,158 @@ async def test_get_user_position_basis_for_asset_uses_asset_route_and_default_us
         user=None,
     )
     assert rows == []
+
+
+@pytest.mark.anyio
+async def test_user_trade_totals_preserve_exact_amounts_and_require_mds_auth(monkeypatch):
+    client = MarketDataClient(base_url="http://127.0.0.1:8011")
+    user = User()
+    row = {
+        "asset_id": "10",
+        "sub_account": 1,
+        "side": "Buy",
+        "bucket_start_ns": 0,
+        "is_liquidation": False,
+        "is_auto_deleverage": False,
+        "quantity": "0.000000000000000001",
+        "amount": "0.000000000000000000000000000000000001",
+        "fees_paid": "0",
+        "rebates_received": "0.001",
+    }
+    get = AsyncMock(
+        return_value={"totals": [row], "has_next_page": True, "next_cursor": "second_key-2"}
+    )
+    monkeypatch.setattr(client, "_get", get)
+    page = await client.get_user_trade_totals(
+        user=user,
+        asset_id=AssetIdentifier("10"),
+        sub_account=1,
+        side="Buy",
+        start_timestamp_ns=0,
+        end_timestamp_ns=3_600_000_000_000,
+        cursor="first_key-1",
+        limit=1,
+    )
+    get.assert_awaited_once_with(
+        f"/trade-totals/user/{user.public_key}",
+        params={
+            "asset_id": "10",
+            "sub_account": 1,
+            "side": "Buy",
+            "start_timestamp_ns": 0,
+            "end_timestamp_ns": 3_600_000_000_000,
+            "cursor": "first_key-1",
+            "limit": 1,
+        },
+        requires_auth=True,
+        user=user,
+    )
+    assert page.totals[0].amount == Decimal("1e-36")
+    assert page.totals[0].rebates_received == Decimal("0.001")
+    assert page.has_next_page and page.next_cursor == "second_key-2"
+
+    get.reset_mock()
+    get.return_value = {"totals": [], "has_next_page": False, "next_cursor": None}
+    empty = await client.get_user_trade_totals(user=user)
+    assert empty.totals == []
+    assert empty.next_cursor is None and not empty.has_next_page
+    get.assert_awaited_once_with(
+        f"/trade-totals/user/{user.public_key}",
+        params=None,
+        requires_auth=True,
+        user=user,
+    )
+
+
+@pytest.mark.anyio
+async def test_open_interest_history_preserves_measurement_time_and_sides(monkeypatch):
+    client = MarketDataClient(base_url="http://127.0.0.1:8011")
+    get = AsyncMock(
+        return_value={
+            "items": [
+                {"asset_id": "7", "long": "0.000000000000000001", "short": "0", "timestamp_ns": 10}
+            ],
+            "has_next_page": False,
+            "next_end_timestamp_ns": None,
+        }
+    )
+    monkeypatch.setattr(client, "_get", get)
+    result = await client.get_open_interest_history(
+        AssetIdentifier("7"), start_timestamp_ns=0, end_timestamp_ns=11, limit=1
+    )
+    get.assert_awaited_once_with(
+        "/openinterest/7/history",
+        params={"start_timestamp_ns": 0, "end_timestamp_ns": 11, "limit": 1},
+        requires_auth=False,
+    )
+    assert result.items[0].timestamp_ns == 10
+    assert result.items[0].long == Decimal("0.000000000000000001")
+    assert result.items[0].short == 0
+    assert not result.has_next_page
+    assert result.next_end_timestamp_ns is None
+
+
+@pytest.mark.anyio
+async def test_price_history_keeps_stale_index_and_absent_mark(monkeypatch):
+    client = MarketDataClient(base_url="http://127.0.0.1:8011")
+    get = AsyncMock(
+        return_value={
+            "items": [
+                {
+                    "asset_id": "7",
+                    "mark_price": None,
+                    "index_price": "0.000000000000000001",
+                    "price_state": "degraded",
+                    "timestamp_ns": 10,
+                }
+            ],
+            "has_next_page": False,
+            "next_end_timestamp_ns": None,
+        }
+    )
+    monkeypatch.setattr(client, "_get", get)
+    result = await client.get_price_history(
+        AssetIdentifier("7"), interval=Interval.MONTH_1, start_timestamp_ns=0, end_timestamp_ns=11
+    )
+    get.assert_awaited_once_with(
+        "/prices/7/history",
+        params={"interval": "1M", "start_timestamp_ns": 0, "end_timestamp_ns": 11},
+        requires_auth=False,
+    )
+    assert result.items[0].price_state == TickerPriceState.DEGRADED
+    assert result.items[0].index_price == Decimal("1e-18")
+    assert result.items[0].mark_price is None
+    assert result.next_end_timestamp_ns is None
+
+
+@pytest.mark.anyio
+async def test_payment_totals_preserve_incomplete_receipts_and_decimal_precision(monkeypatch):
+    client = MarketDataClient(base_url="http://127.0.0.1:8011")
+    user = User()
+    row = {
+        "asset_id": "7",
+        "sub_account": 0,
+        "bucket_start_ns": 0,
+        "receipt_count": 2,
+        "gross_receipt_count": 1,
+        "funding_amount": "-10000000000000000000000000000.000000000000000001",
+        "borrow_interest_amount": "0",
+        "quote_borrow_interest_amount": "0",
+        "gross": None,
+    }
+    get = AsyncMock(return_value={"totals": [row], "has_next_page": True, "next_cursor": "older"})
+    monkeypatch.setattr(client, "_get", get)
+    page = await client.get_user_payment_totals(
+        user=user, asset_id=AssetIdentifier("7"), sub_account=0, cursor="newer", limit=1
+    )
+    get.assert_awaited_once_with(
+        f"/payment-totals/user/{user.public_key}",
+        params={"asset_id": "7", "sub_account": 0, "cursor": "newer", "limit": 1},
+        requires_auth=True,
+        user=user,
+    )
+    assert page.totals[0].funding_amount == Decimal(
+        "-10000000000000000000000000000.000000000000000001"
+    )
+    assert page.totals[0].gross is None
+    assert page.next_cursor == "older"

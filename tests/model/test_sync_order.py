@@ -57,6 +57,7 @@ def test_sync_taker_order_round_trips_through_order():
 
 def test_parse_sync_fill_events():
     user = User().public_key
+    vault = "3333333333333333333333333333333333333333333333333333333333333333"
     approved = {
         "asset": "1",
         "maker_quotes": [
@@ -76,6 +77,13 @@ def test_parse_sync_fill_events():
             "inner": {"nonce": 0, "signature": "0xab"},
             "expiry": 10,
             "chain_id": CHAIN_ID,
+            "vault": vault,
+            "tplus_user": user,
+            "sub_account_index": 1,
+            "settler": user,
+            "mode": "margin",
+            "asset_in": "11" * 32,
+            "asset_out": "22" * 32,
             "amount_in": "100000000",
             "amount_out": "1000000000000000000",
             "conversion": {
@@ -90,9 +98,17 @@ def test_parse_sync_fill_events():
         "timestamp_ns": 1,
     }
     on_stream = {"type": "event", "channel": "pending-fills", "data": approved}
-    assert isinstance(parse_sync_fill_event(on_stream), SyncSettlementApproved)
+    enveloped = parse_sync_fill_event(on_stream)
+    assert isinstance(enveloped, SyncSettlementApproved)
+    assert enveloped.approval.vault == vault
     event = parse_sync_fill_event(approved)
     assert isinstance(event, SyncSettlementApproved)
+    assert event.approval.model_dump(mode="json")["vault"] == vault
+    assert (event.approval.settler, event.approval.asset_in, event.approval.chain_id) == (
+        event.settler,
+        event.asset_in,
+        event.chain_id,
+    )
     assert event.amount_in == 100_000_000
     assert event.approval.inner.nonce == 0
     assert event.approval.amount_in == 100_000_000
@@ -191,21 +207,20 @@ def test_sync_helpers_reject_unknown_sides_before_signing(helper, side):
 
 
 CHECKSUMMED_EXECUTOR = "0xabCDeF0123456789AbcdEf0123456789aBCDEF01"
-CANONICAL_EXECUTOR = "0xabcdef0123456789abcdef0123456789abcdef01"
 
 
 def test_sync_quote_executor_address_is_canonicalized_before_signing():
     details = SyncQuoteOrderDetails(
         limit_price=1, quantity=1, executor_address=CHECKSUMMED_EXECUTOR
     )
-    assert details.executor_address == CANONICAL_EXECUTOR
-    assert details.model_dump()["SyncQuote"]["executor_address"] == CANONICAL_EXECUTOR
+    assert details.executor_address == CHECKSUMMED_EXECUTOR.lower()
+    assert details.model_dump()["SyncQuote"]["executor_address"] == CHECKSUMMED_EXECUTOR.lower()
     # Uppercase and unprefixed forms are accepted and canonicalized the same way.
     assert (
         SyncQuoteOrderDetails(
-            limit_price=1, quantity=1, executor_address=CANONICAL_EXECUTOR[2:].upper()
+            limit_price=1, quantity=1, executor_address=CHECKSUMMED_EXECUTOR[2:].upper()
         ).executor_address
-        == CANONICAL_EXECUTOR
+        == CHECKSUMMED_EXECUTOR.lower()
     )
 
 

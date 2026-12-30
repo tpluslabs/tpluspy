@@ -61,8 +61,8 @@ def test_parse_trading_account_reads_noncollateralized_balances():
     assert account.spot_canonical_balances.spot_account_balance == {"3": Decimal("30")}
 
 
-def test_parse_trading_account_settlement_locks():
-    token = "62622e77d1349face943c6e7d5c01c61465fe1dc000000000000000000000000@000000000000007a69"
+def test_parse_trading_account_settlement_locks(usd_token_asset):
+    token = f"{usd_token_asset.address}@000000000000007a69"
     inventory = parse_user_inventory(
         {
             "accounts": {

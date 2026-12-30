@@ -182,13 +182,12 @@ def _transfer(
 def _clear(cli_ctx: CLIContext, account_index: int, asset_id: str):
     """Clear a position on a sub-account.
 
-    Spot of the asset is first squashed into the position's base liabilities
-    (any asset, not only USD), but only while the quote leg is exactly zero: a
-    short with a quote leg is closed by trading. Once the base leg is flat, spot
-    USD repays a quote loss and a quote profit is moved to spot USD. A long
-    moves only a quote profit to spot USD and keeps its base. Any other open
-    position is rejected with ``No settled PnL while the long is open`` or
-    ``No settled PnL while the short is open``.
+    Flat positions settle against spot USD. If base credits or liabilities
+    are worth less than $20 at the oracle price, a long first moves its
+    base credits to spot and a short repays as much as possible from
+    spot. Both then settle against spot USD. Unpaid base liabilities remain.
+    Other longs can only move net quote credits to spot USD. Other shorts
+    can use spot to repay base liabilities only if both quote amounts are zero.
     """
     client = cli_ctx.orderbook_client()
     response = asyncio.run(client.request_clear_position(account_index, asset_id))

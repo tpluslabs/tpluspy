@@ -7,7 +7,11 @@ from typing import Any
 
 from tplus.client.auth import AuthenticatedClient
 from tplus.client.base import page_params
-from tplus.exceptions import NotFoundError
+from tplus.exceptions import (
+    MalformedBookSnapshotError,
+    MissingBookSnapshotError,
+    NotFoundError,
+)
 from tplus.model.asset_identifier import AssetIdentifier
 from tplus.model.klines import (
     Interval,
@@ -15,14 +19,16 @@ from tplus.model.klines import (
     Timebar,
     parse_klines_page,
 )
-from tplus.model.open_interest import OpenInterest, parse_open_interest
+from tplus.model.open_interest import OpenInterest, OpenInterestHistoryPage, parse_open_interest
 from tplus.model.order import UserOrdersPage, parse_user_orders_page
 from tplus.model.orderbook import DepthTop, OrderBook, OrderBookDiff
+from tplus.model.payments import PaymentTotalsPage
 from tplus.model.position_basis import PositionBasisResponse, parse_position_basis
 from tplus.model.sub_account import SubAccountNamesResponse
-from tplus.model.ticker import Ticker, parse_tickers
+from tplus.model.ticker import PriceHistoryPage, Ticker, parse_tickers
 from tplus.model.trades import (
     Trade,
+    TradeTotalsPage,
     UserTradesPage,
     parse_single_trade,
     parse_trades,
@@ -32,6 +38,11 @@ from tplus.types import UserType
 
 DEFAULT_BASE_URL = "http://localhost:8011"
 DEFAULT_MAX_KLINE_PAGES = 50
+# A book snapshot frame grows with the book, past the 1 MiB at which `websockets` closes
+# the stream with 1009 by default. 16 MiB is what the Rust client accepts in one frame.
+BOOK_SNAPSHOT_MAX_SIZE = 16 * 1024 * 1024
+# What every book snapshot frame carries: `stale` is omitted when false.
+BOOK_SNAPSHOT_FIELDS = ("asks", "bids", "sequence_number")
 
 
 class MarketDataClient(AuthenticatedClient):
@@ -41,15 +52,18 @@ class MarketDataClient(AuthenticatedClient):
     MDS itself (its own nonce/token handshake, separate from the OMS token).
     """
 
+    _login_service: str = "mds"
+
     def __init__(self, base_url: str = DEFAULT_BASE_URL, **kwargs: Any) -> None:
         super().__init__(base_url, **kwargs)
 
     async def get_orderbook_snapshot(
         self, asset_id: AssetIdentifier, limit: int | None = None
     ) -> OrderBook:
-        """Best levels per side (default 50); use ``limit=-1`` for a complete book.
+        """Fetch a depth snapshot. Omitting ``limit`` uses the server default.
 
-        A snapshot used with depth diffs must request the complete book.
+        Pass ``limit=-1`` when seeding a book from depth diffs so older servers
+        also return the full book. A positive limit selects that many levels per side.
         """
         params = {"limit": limit} if limit is not None else None
         response = await self._get(f"/marketdepth/{asset_id}", params=params, requires_auth=False)
@@ -161,6 +175,43 @@ class MarketDataClient(AuthenticatedClient):
         """Open interest for `asset_id`, `None` until the market first reports it."""
         response = await self._get(f"/openinterest/{asset_id}", requires_auth=False)
         return OpenInterest.model_validate(response)
+
+    async def get_price_history(
+        self,
+        asset_id: AssetIdentifier,
+        *,
+        interval: Interval | str | None = None,
+        start_timestamp_ns: int | None = None,
+        end_timestamp_ns: int | None = None,
+        limit: int | None = None,
+    ) -> PriceHistoryPage:
+        """Get the latest mark, index and price state per UTC interval of one minute or wider."""
+        params = page_params(
+            None,
+            limit,
+            interval=str(interval) if interval is not None else None,
+            start_timestamp_ns=start_timestamp_ns,
+            end_timestamp_ns=end_timestamp_ns,
+        )
+        data = await self._get(f"/prices/{asset_id}/history", params=params, requires_auth=False)
+        return PriceHistoryPage.model_validate(data)
+
+    async def get_open_interest_history(
+        self,
+        asset_id: AssetIdentifier,
+        *,
+        start_timestamp_ns: int | None = None,
+        end_timestamp_ns: int | None = None,
+        limit: int | None = None,
+    ) -> OpenInterestHistoryPage:
+        """Get per-minute measurements, newest first. Start inclusive, end exclusive."""
+        params = page_params(
+            None, limit, start_timestamp_ns=start_timestamp_ns, end_timestamp_ns=end_timestamp_ns
+        )
+        data = await self._get(
+            f"/openinterest/{asset_id}/history", params=params, requires_auth=False
+        )
+        return OpenInterestHistoryPage.model_validate(data)
 
     async def get_all_open_interest(self) -> list[OpenInterest]:
         """Open interest for every market, one row per listed market."""
@@ -302,6 +353,78 @@ class MarketDataClient(AuthenticatedClient):
             return parse_user_trades_page([])
 
         return parse_user_trades_page(data)
+
+    async def get_user_payment_totals(
+        self,
+        user: UserType | None = None,
+        *,
+        asset_id: AssetIdentifier | None = None,
+        sub_account: int | None = None,
+        start_timestamp_ns: int | None = None,
+        end_timestamp_ns: int | None = None,
+        cursor: str | None = None,
+        limit: int | None = None,
+    ) -> PaymentTotalsPage:
+        """Read committed funding and interest totals since collection began.
+
+        Omit both bounds for cumulative totals. Supply two UTC hour boundaries
+        at most 31 days apart for hourly rows. The end is exclusive. Export gaps remain uncovered.
+        Pass next_cursor as cursor with the same filters. Amounts may change
+        between requests. Restart without a cursor to refresh earlier rows.
+        """
+        public_key = self._validate_user_public_key(user=user)
+        data = await self._get(
+            f"/payment-totals/user/{public_key}",
+            params=page_params(
+                None,
+                limit,
+                cursor=cursor,
+                asset_id=str(asset_id) if asset_id is not None else None,
+                sub_account=sub_account,
+                start_timestamp_ns=start_timestamp_ns,
+                end_timestamp_ns=end_timestamp_ns,
+            ),
+            requires_auth=True,
+            user=user,
+        )
+        return PaymentTotalsPage.model_validate(data)
+
+    async def get_user_trade_totals(
+        self,
+        user: UserType | None = None,
+        *,
+        asset_id: AssetIdentifier | None = None,
+        sub_account: int | None = None,
+        side: str | None = None,
+        start_timestamp_ns: int | None = None,
+        end_timestamp_ns: int | None = None,
+        cursor: str | None = None,
+        limit: int | None = None,
+    ) -> TradeTotalsPage:
+        """Read committed trade totals since collection began.
+
+        Omit both bounds for cumulative totals. Supply two UTC hour boundaries
+        at most 31 days apart for hourly rows. The end is exclusive. Export gaps remain uncovered.
+        Pass next_cursor as cursor with the same filters. Amounts may change
+        between requests. Restart without a cursor to refresh earlier rows.
+        """
+        public_key = self._validate_user_public_key(user=user)
+        data = await self._get(
+            f"/trade-totals/user/{public_key}",
+            params=page_params(
+                None,
+                limit,
+                cursor=cursor,
+                asset_id=str(asset_id) if asset_id is not None else None,
+                sub_account=sub_account,
+                side=side,
+                start_timestamp_ns=start_timestamp_ns,
+                end_timestamp_ns=end_timestamp_ns,
+            ),
+            requires_auth=True,
+            user=user,
+        )
+        return TradeTotalsPage.model_validate(data)
 
     async def get_user_orders(
         self,
@@ -490,6 +613,43 @@ class MarketDataClient(AuthenticatedClient):
         path = f"/marketdepth/diff/{asset_id}"
         async for diff in self._stream_ws(path, lambda d: OrderBookDiff(**d), requires_auth=False):
             yield diff
+
+    async def stream_depth_from_snapshot(
+        self, asset_id: AssetIdentifier
+    ) -> AsyncIterator[OrderBook | OrderBookDiff]:
+        """The book snapshot of `asset_id`, then each change to it: no REST read is needed.
+
+        An `OrderBook` is the book to hold in place of any held before: the first item,
+        and each replacement of the book (this stream sends no `reset`). An `OrderBookDiff`
+        numbered the book's `sequence_number` plus one changes its levels; one with no
+        levels at the book's own number changes `stale` alone. Any other number means
+        frames were lost: open the stream again.
+
+        Raises `MissingBookSnapshotError` when the first frame is not a book snapshot:
+        a service that does not start the stream from the book snapshot sends diffs
+        alone, with no book to apply them to. Raises `MalformedBookSnapshotError`, or
+        the model's validation error, for a book snapshot frame that cannot be read:
+        holding it as the book would hold a wrong one.
+        """
+
+        def parse(frame: dict) -> dict | OrderBookDiff:
+            # A book snapshot is read in the loop below, where a failure ends the stream.
+            return frame if frame.get("snapshot") else OrderBookDiff(**frame)
+
+        path = f"/marketdepth/diff/{asset_id}?snapshot=true"
+        settings = self._settings.websocket_kwargs
+        ws_kwargs = {"max_size": settings.get("max_size", BOOK_SNAPSHOT_MAX_SIZE)}
+        book_held = False
+        async for item in self._stream_ws(path, parse, requires_auth=False, ws_kwargs=ws_kwargs):
+            if isinstance(item, dict):
+                missing = [key for key in BOOK_SNAPSHOT_FIELDS if key not in item]
+                if missing:
+                    raise MalformedBookSnapshotError(missing)
+                item = OrderBook.model_validate(item)
+                book_held = True
+            elif not book_held:
+                raise MissingBookSnapshotError(item.sequence_number)
+            yield item
 
     async def stream_sync_book_depth(
         self, asset_id: AssetIdentifier, mm_pubkey: str

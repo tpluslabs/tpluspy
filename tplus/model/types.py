@@ -46,8 +46,8 @@ def refuse_number(value: Any) -> Any:
 WholeUnits = Annotated[Decimal, Field(gt=0), BeforeValidator(refuse_number)]
 """A positive ``Decimal`` in whole units, written as a string in JSON."""
 
-MultisigPermissionLevel = Literal["low", "medium", "high"]
-"""A multisig permission level, ordered low < medium < high."""
+MultisigPermissionLevel = Literal["read_only", "low", "medium", "high"]
+"""A multisig permission level, ordered read_only < low < medium < high."""
 
 MULTISIG_PERMISSION_LEVELS: tuple[str, ...] = get_args(MultisigPermissionLevel)
 

@@ -36,12 +36,42 @@ class UnlistedUserError(BaseTplusException, ValueError):
     """A user this OMS does not list."""
 
 
+class MissingBookSnapshotError(BaseTplusException):
+    """A depth stream opened from the book snapshot sent a diff before any book snapshot."""
+
+    def __init__(self, sequence_number: int) -> None:
+        super().__init__(
+            f"depth diff at sequence {sequence_number} arrived before any book snapshot: "
+            "the service did not start the stream from the book snapshot"
+        )
+        self.sequence_number = sequence_number
+
+
+class MalformedBookSnapshotError(BaseTplusException, ValueError):
+    """A book snapshot frame on a depth stream lacks a field every book snapshot carries."""
+
+    def __init__(self, missing: list[str]) -> None:
+        super().__init__(f"book snapshot frame without {', '.join(missing)}")
+        self.missing = missing
+
+
 class UnreadableBalanceError(BaseTplusException, ValueError):
     """A balance the OMS returned without a usable value."""
 
     def __init__(self, message: str, asset_key: str) -> None:
         super().__init__(message)
         self.asset_key = asset_key
+
+
+class UnreadableWithdrawalReplyError(BaseTplusException, ValueError):
+    """An OMS reply that does not say whether the withdrawal exists."""
+
+    def __init__(self, reply: object) -> None:
+        super().__init__(
+            f"Withdrawal outcome unknown: unreadable OMS reply {reply!r}. "
+            "Check withdrawal status before retrying."
+        )
+        self.reply = reply
 
 
 class MissingClientUserError(BaseTplusException):
@@ -167,7 +197,9 @@ UNAUTHENTICATED_STATUS_CODES = frozenset({401, 403})
 # The status of a refusal that logging in again can cure. See ``is_session_rejected``.
 SESSION_REJECTED_STATUS = 401
 # The codes the OMS and the MDS give that refusal.
-_SESSION_REJECTED_CODES = frozenset({"UNAUTHORIZED", "TOKEN_EXPIRED", "TOKEN_EVICTED"})
+_SESSION_REJECTED_CODES = frozenset(
+    {"UNAUTHORIZED", "TOKEN_EXPIRED", "TOKEN_EVICTED", "TOKEN_REVOKED"}
+)
 
 _RATE_LIMIT_CODES = frozenset({"RATE_LIMITED"})
 
@@ -210,8 +242,9 @@ def is_session_rejected(response: httpx.Response) -> bool:
 
     Only then can a new login help. The OMS and the MDS answer a missing or unknown
     token with ``401`` and the code ``UNAUTHORIZED``, an expired one with
-    ``TOKEN_EXPIRED`` and one evicted by the per-user token cap with
-    ``TOKEN_EVICTED``; the last two fall back to ``UNAUTHORIZED`` once the service
+    ``TOKEN_EXPIRED``, one evicted by the per-user token cap with
+    ``TOKEN_EVICTED`` and one whose signing key was removed or lowered with
+    ``TOKEN_REVOKED``; the last three fall back to ``UNAUTHORIZED`` once the service
     has forgotten why the token stopped working. The API gateway
     answers ``401`` ``GATEWAY_ROUTE_CHANGED`` when the user moved to another OMS,
     and states that the request was not executed. Every other refusal would be

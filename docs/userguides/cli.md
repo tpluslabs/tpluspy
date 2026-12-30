@@ -82,6 +82,8 @@ echo "hello" | tplus sign --account alice
 
 `create`/`get`/`list` talk to the orderbook (`--orderbook-base-url`); `depth`
 and `klines` read from the market-data service (`--market-data-base-url`).
+`create` signs in as the account (`--tplus-account`), which must hold a balance of
+the asset to start its market.
 
 ```shell
 tplus markets create <asset_id>
@@ -375,6 +377,17 @@ Deposit tokens into the vault.
 ```shell
 tplus deposit <token> --amount 1000000000000000000 [--wait]
 ```
+
+## `tplus verify-deposit-address` *(requires `[evm]` extras)*
+
+Check on chain that a deposit address from the deposit sweeper is yours, before sending funds to it.
+
+```shell
+tplus verify-deposit-address <address> --factory <factory> --index 0 --chain-id <chain-id>
+```
+
+Pass the factory, index and chain ID the deposit sweeper lists for the address. The vault comes from
+the OMS registry for that chain, or from `--vault-address`.
 
 ## `tplus settle`
 

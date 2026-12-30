@@ -8,7 +8,7 @@ from tplus._cli._context import (
     clearing_url_option,
     pass_cli_context,
 )
-from tplus.cli_tools import ignore_ssl_option
+from tplus.cli_tools import chain_id_option, ignore_ssl_option
 
 
 @click.group()
@@ -18,7 +18,7 @@ def debug():
 
 @debug.command("set-registry-address")
 @click.argument("address")
-@click.option("--chain-id", "chain_id", type=int, required=True)
+@chain_id_option(evm=True)
 @clearing_url_option()
 @ignore_ssl_option()
 @pass_cli_context
@@ -35,7 +35,7 @@ def _set_registry_address(cli_ctx: CLIContext, address: str, chain_id: int):
 
 @debug.command("set-credential-manager-address")
 @click.argument("address")
-@click.option("--chain-id", "chain_id", type=int, required=True)
+@chain_id_option(evm=True)
 @clearing_url_option()
 @ignore_ssl_option()
 @pass_cli_context

@@ -100,12 +100,13 @@ async with OrderBookClient(base_url=..., default_user=trader) as client:
     await client.create_limit_order(...)
 ```
 
-A signer can be capped at a maximum permission level. Pass `max_multisig_permission_level="low"`
+A signer can be capped at a maximum permission level. Pass
+`max_multisig_permission_level="read_only"` (logging in to read the account), `"low"`
 (orders, position closes, sub-account transfers) or `"medium"` (also settlements) and the
 clearing engine ignores the signer's signature on any action above the cap, so it adds no
 weight there: a signer capped below `"high"` can trade but never withdraw, replace the
-multisig config, or change a signer already on the account on its own. It can add further signers, capped at or below its own
-level. Omit the argument for an uncapped signer:
+multisig config, or change a signer already on the account on its own. It can add further signers, capped
+from `"low"` up to its own level. Omit the argument for an uncapped signer:
 
 ```{code-block} python
 demo = User()

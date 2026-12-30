@@ -8,9 +8,10 @@ import httpx
 import pytest
 from eth_pydantic_types import HexBytes
 
-from tests.conftest import EXAMPLE_USD_TOKEN, SEPOLIA_CHAIN_ID
+from tests.conftest import SEPOLIA_CHAIN_ID, USD_TOKEN
 from tplus.client.oms.assetregistry import AssetRegistryClient
 from tplus.client.withdrawal import WithdrawalClient
+from tplus.evm.backends.base import EVMBackend
 from tplus.evm.contracts import DepositVault
 from tplus.evm.exceptions import ContractLogicError
 from tplus.evm.managers.withdraw import (
@@ -21,17 +22,24 @@ from tplus.evm.managers.withdraw import (
 from tplus.exceptions import InvalidPollInterval, OmsError
 from tplus.logger import get_logger
 from tplus.model.approval import InnerApproval, WithdrawalApproval
-from tplus.model.asset_identifier import Address32, AssetAddress
+from tplus.model.asset_identifier import Address32, AssetAddress, AssetIdentifier
 from tplus.model.conversion import ConversionInfo
 from tplus.model.types import ChainID, UserPublicKey
 from tplus.model.user_event import WithdrawalSignatureAvailable
-from tplus.model.withdrawal import QueuedWithdrawal, WithdrawalApproved
+from tplus.model.withdrawal import (
+    QueuedWithdrawal,
+    WithdrawalApproved,
+    WithdrawalAwaitingSignature,
+    WithdrawalStatus,
+)
 from tplus.utils.amount import Amount
 from tplus.utils.user import User
 from tplus.utils.user.model import EvmAccount
 
 CHAIN_ID = ChainID.evm(SEPOLIA_CHAIN_ID)
-USDC = AssetAddress.from_evm_address(EXAMPLE_USD_TOKEN, CHAIN_ID)
+USDC = AssetAddress.from_evm_address(AssetIdentifier(USD_TOKEN).evm_address, CHAIN_ID)
+MAINNET_USDC = AssetAddress.from_evm_address(AssetIdentifier(USD_TOKEN).evm_address, ChainID.evm(1))
+CHAIN_SECS = 1_700_000_000
 WITHDRAWER = UserPublicKey("ab" * 32)
 TARGET = Address32("1111111111111111111111111111111111111111000000000000000000000000")
 ONE_THOUSAND_INVENTORY = 1_000 * 10**18
@@ -57,11 +65,15 @@ def _build_manager(decimals: int = 6) -> WithdrawalManager:
 
     manager._decimals_cache = dict(SEEDED_DECIMALS_CACHE)
 
+    manager._resolved_backend = MagicMock(spec_set=EVMBackend)
+    manager._resolved_backend.latest_timestamp = CHAIN_SECS
+
     manager.vault = MagicMock(spec_set=DepositVault)
     manager.vault.get_withdrawal_count.return_value = 4
     manager.vault.get_withdrawal_quorum.return_value = 1
 
     manager.withdrawals = MagicMock(spec_set=WithdrawalClient)
+    manager.withdrawals.init_withdrawal.return_value = None
 
     manager.registry_client = MagicMock(spec_set=AssetRegistryClient)
     manager.registry_client.get_asset_decimals.side_effect = lambda assets: {
@@ -83,7 +95,7 @@ def _signed_request(manager: WithdrawalManager):
 async def test_init_withdrawal_amount_with_decimals(manager):
     amount = Amount(amount=ONE_THOUSAND_USDC, decimals=6)
 
-    info = await manager.init_withdrawal(USDC, amount, target=TARGET)
+    info = await manager.init_withdrawal(USDC, amount, target=TARGET, nonce=4)
 
     assert _signed_request(manager).inner.amount == ONE_THOUSAND_INVENTORY
     assert info.amount == ONE_THOUSAND_INVENTORY
@@ -152,6 +164,7 @@ def test_get_erc20_decimals_reads_from_chain(manager, signer, chain):
 
     token = MockERC20.deploy(signer, "U.S. Dollar Coin", "USDC", 6, sender=signer)
     asset = AssetAddress.from_evm_address(token.address, ChainID.from_parts(0, chain.chain_id))
+    manager._resolved_backend = None  # the connected chain, not the mock
 
     assert manager.get_erc20_decimals(asset) == 6
 
@@ -192,7 +205,9 @@ async def test_init_withdrawal_rejects_asset_on_another_chain(manager, asset):
 )
 async def test_init_withdrawal_rejects_non_positive_poll_interval(manager, poll_interval):
     with pytest.raises(InvalidPollInterval) as error:
-        await manager.init_withdrawal(USDC, 1, then_execute=True, poll_interval=poll_interval)
+        await manager.init_withdrawal(
+            USDC, 1, nonce=4, then_execute=True, poll_interval=poll_interval
+        )
 
     assert error.value.poll_interval == poll_interval
     manager.withdrawals.init_withdrawal.assert_not_awaited()
@@ -202,7 +217,7 @@ async def test_init_withdrawal_rejects_non_positive_poll_interval(manager, poll_
 async def test_init_withdrawal_raises_failed_quorum_read(manager):
     manager.vault.get_withdrawal_quorum.side_effect = ContractLogicError("execution reverted")
     with pytest.raises(ContractLogicError):
-        await manager.init_withdrawal(USDC, 1, target=TARGET, then_execute=True)
+        await manager.init_withdrawal(USDC, 1, target=TARGET, nonce=4, then_execute=True)
 
     manager.withdrawals.open_ws.assert_not_called()
     manager.withdrawals.init_withdrawal.assert_not_awaited()
@@ -239,7 +254,7 @@ async def test_execute_withdrawal_pays_zero_prefixed_root_account(
     manager.account.address = root_address
     target = root_address if explicit_target else None
 
-    info = await manager.init_withdrawal(USDC, ONE_THOUSAND_INVENTORY, target=target)
+    info = await manager.init_withdrawal(USDC, ONE_THOUSAND_INVENTORY, target=target, nonce=4)
     await manager.execute_withdrawal(info, approvals, user=manager.default_user)
 
     _, _, target, _, _, _ = manager.vault.withdraw.call_args.args
@@ -264,23 +279,38 @@ async def test_execute_withdrawal_uses_approval_amount(manager, approvals):
     assert withdrawal["nonce"] == 4
 
 
-def _approval_row(signature_count: int = 1) -> QueuedWithdrawal:
-    approvals = [_build_approval(signature=bytes([index])) for index in range(signature_count)]
+def _approval_row(
+    signature_count: int = 1, nonce: int = 4, *, expiry_secs: int = 9_999_999_999
+) -> QueuedWithdrawal:
+    approvals = [
+        _build_approval(signature=bytes([index]), expiry_secs=expiry_secs, nonce=nonce)
+        for index in range(signature_count)
+    ]
+    return _build_queued_row(nonce, WithdrawalApproved(type="approved", approvals=approvals))
+
+
+def _build_awaiting_row(nonce: int) -> QueuedWithdrawal:
+    return _build_queued_row(nonce, WithdrawalAwaitingSignature(type="awaiting_signature"))
+
+
+def _build_queued_row(
+    nonce: int, status: WithdrawalStatus, asset: AssetAddress = USDC
+) -> QueuedWithdrawal:
     return QueuedWithdrawal(
         user=WITHDRAWER,
-        asset=USDC,
+        asset=asset,
         amount=ONE_THOUSAND_INVENTORY,
-        nonce=4,
+        nonce=nonce,
         target=TARGET,
-        status=WithdrawalApproved(type="approved", approvals=approvals),
+        status=status,
     )
 
 
 def _build_approval(
-    signature: bytes = b"\x00", expiry_secs: int = 9_999_999_999
+    signature: bytes = b"\x00", expiry_secs: int = 9_999_999_999, nonce: int = 4
 ) -> WithdrawalApproval:
     return WithdrawalApproval(
-        inner=InnerApproval(nonce=4, signature=HexBytes(signature)),
+        inner=InnerApproval(nonce=nonce, signature=HexBytes(signature)),
         expiry=expiry_secs,
         chain_id=CHAIN_ID,
         epoch_hash=HexBytes(bytes([3] * 32)),
@@ -380,7 +410,9 @@ async def test_withdrawal_signature_available_before_init_response_is_not_lost(
     manager.withdrawals.init_withdrawal.side_effect = init
     manager.withdrawals.get_withdrawal_status.return_value = [_approval_row()]
     manager.execute_withdrawal = AsyncMock()
-    await manager.init_withdrawal(USDC, 1, target=TARGET, then_execute=True, poll_timeout=1)
+    await manager.init_withdrawal(
+        USDC, 1, target=TARGET, nonce=4, then_execute=True, poll_timeout=1
+    )
     manager.execute_withdrawal.assert_awaited_once()
     assert manager.withdrawals.get_withdrawal_status.await_count == 1
 
@@ -408,7 +440,7 @@ async def test_reconnect_resynchronises_status(manager, instant_reconnect):
     manager.withdrawals.get_withdrawal_status.side_effect = status
     manager.execute_withdrawal = AsyncMock()
     await manager.init_withdrawal(
-        USDC, 1, target=TARGET, then_execute=True, poll_interval=10, poll_timeout=1
+        USDC, 1, target=TARGET, nonce=4, then_execute=True, poll_interval=10, poll_timeout=1
     )
     assert connections == 2
     assert manager.withdrawals.get_withdrawal_status.await_count == 2
@@ -421,7 +453,13 @@ async def test_init_withdrawal_raises_outcome_unknown_without_approval(manager):
     manager.withdrawals.get_withdrawal_status.return_value = []
     with pytest.raises(TimeoutError, match="outcome unknown"):
         await manager.init_withdrawal(
-            USDC, 1, target=TARGET, then_execute=True, poll_interval=0.001, poll_timeout=0.02
+            USDC,
+            1,
+            target=TARGET,
+            nonce=4,
+            then_execute=True,
+            poll_interval=0.001,
+            poll_timeout=0.02,
         )
 
     manager.vault.withdraw.assert_not_called()
@@ -437,7 +475,7 @@ async def test_init_withdrawal_returns_after_executing_when_the_event_stream_die
     manager.execute_withdrawal = AsyncMock()
 
     info = await manager.init_withdrawal(
-        USDC, 1, target=TARGET, then_execute=True, poll_interval=0.001, poll_timeout=1
+        USDC, 1, target=TARGET, nonce=4, then_execute=True, poll_interval=0.001, poll_timeout=1
     )
 
     manager.execute_withdrawal.assert_awaited_once()
@@ -451,7 +489,7 @@ async def test_init_withdrawal_rereads_status_every_poll_interval(manager):
     manager.withdrawals.get_withdrawal_status.side_effect = [[], [_approval_row()]]
     manager.execute_withdrawal = AsyncMock()
     await manager.init_withdrawal(
-        USDC, 1, target=TARGET, then_execute=True, poll_interval=0.001, poll_timeout=1
+        USDC, 1, target=TARGET, nonce=4, then_execute=True, poll_interval=0.001, poll_timeout=1
     )
 
     assert manager.withdrawals.get_withdrawal_status.await_count == 2
@@ -465,7 +503,13 @@ async def test_init_withdrawal_skips_row_below_quorum(manager):
     manager.withdrawals.get_withdrawal_status.return_value = [_approval_row()]
     with pytest.raises(TimeoutError, match="outcome unknown"):
         await manager.init_withdrawal(
-            USDC, 1, target=TARGET, then_execute=True, poll_interval=0.001, poll_timeout=0.02
+            USDC,
+            1,
+            target=TARGET,
+            nonce=4,
+            then_execute=True,
+            poll_interval=0.001,
+            poll_timeout=0.02,
         )
 
     manager.vault.withdraw.assert_not_called()
@@ -480,12 +524,45 @@ async def test_init_withdrawal_submits_at_quorum(manager):
         [_approval_row(signature_count=2)],
     ]
     await manager.init_withdrawal(
-        USDC, 1, target=TARGET, then_execute=True, poll_interval=0.001, poll_timeout=1
+        USDC, 1, target=TARGET, nonce=4, then_execute=True, poll_interval=0.001, poll_timeout=1
     )
 
     *_, signatures = manager.vault.withdraw.call_args.args
     assert len(signatures) == 2
     manager.vault.get_withdrawal_quorum.assert_called_once()
+
+
+def _read_executed_nonces(manager: WithdrawalManager) -> list[int]:
+    return [call.args[0]["nonce"] for call in manager.vault.withdraw.call_args_list]
+
+
+@pytest.mark.anyio
+async def test_init_withdrawal_executes_lower_nonces_first(manager):
+    manager.withdrawals.open_ws.return_value = _EventConnection(asyncio.Queue(), asyncio.Event())
+    manager.withdrawals.get_withdrawal_status.side_effect = [
+        [_build_awaiting_row(4), _approval_row(nonce=5)],
+        [_approval_row(nonce=5), _approval_row(nonce=4)],
+    ]
+    await manager.init_withdrawal(
+        USDC, 1, target=TARGET, nonce=5, then_execute=True, poll_interval=0.001, poll_timeout=1
+    )
+
+    assert _read_executed_nonces(manager) == [4, 5]
+
+
+@pytest.mark.anyio
+async def test_execute_approved_withdrawals_stops_at_first_unapproved(manager):
+    manager.withdrawals.get_withdrawal_status.return_value = [
+        _approval_row(nonce=6),
+        _approval_row(nonce=3),
+        _build_awaiting_row(5),
+        _build_queued_row(5, _approval_row(nonce=5).status, asset=MAINNET_USDC),
+        _approval_row(nonce=4),
+    ]
+    withdrawals = await manager.execute_approved_withdrawals(User())
+
+    assert [info.nonce for info in withdrawals] == [4]
+    assert _read_executed_nonces(manager) == [4]
 
 
 @pytest.mark.anyio
@@ -507,7 +584,7 @@ async def test_init_withdrawal_signature_available_ends_wait_between_reads(
     manager.withdrawals.get_withdrawal_status.side_effect = status
     manager.execute_withdrawal = AsyncMock()
     await manager.init_withdrawal(
-        USDC, 1, target=TARGET, then_execute=True, poll_interval=10, poll_timeout=1
+        USDC, 1, target=TARGET, nonce=4, then_execute=True, poll_interval=10, poll_timeout=1
     )
 
     assert manager.withdrawals.get_withdrawal_status.await_count == 2
@@ -520,7 +597,7 @@ async def test_init_withdrawal_raises_non_retryable_status_error(manager, make_o
     manager.withdrawals.get_withdrawal_status.side_effect = make_oms_error("INVALID_REQUEST", 400)
     with pytest.raises(OmsError, match="INVALID_REQUEST"):
         await manager.init_withdrawal(
-            USDC, 1, target=TARGET, then_execute=True, poll_interval=0.001, poll_timeout=1
+            USDC, 1, target=TARGET, nonce=4, then_execute=True, poll_interval=0.001, poll_timeout=1
         )
 
     assert manager.withdrawals.get_withdrawal_status.await_count == 1
@@ -540,6 +617,7 @@ async def test_init_withdrawal_retries_a_timed_out_status_read(manager, status_t
         USDC,
         1,
         target=TARGET,
+        nonce=4,
         then_execute=True,
         poll_interval=0.001,
         poll_timeout=1,
@@ -557,6 +635,7 @@ async def test_repeated_status_timeouts_are_bounded_by_poll_timeout(manager, sta
             USDC,
             1,
             target=TARGET,
+            nonce=4,
             then_execute=True,
             poll_interval=0.001,
             poll_timeout=0.03,
@@ -579,6 +658,7 @@ async def test_init_waits_for_subscription_acknowledgement(manager):
             USDC,
             1,
             target=TARGET,
+            nonce=4,
             then_execute=True,
             poll_timeout=1,
         )
@@ -607,7 +687,9 @@ async def test_subscription_timeout_reports_not_submitted(manager):
         acknowledge=False,
     )
     with pytest.raises(TimeoutError, match="nothing was submitted"):
-        await manager.init_withdrawal(USDC, 1, target=TARGET, then_execute=True, poll_timeout=0.02)
+        await manager.init_withdrawal(
+            USDC, 1, target=TARGET, nonce=4, then_execute=True, poll_timeout=0.02
+        )
     manager.withdrawals.init_withdrawal.assert_not_awaited()
     manager.withdrawals.get_withdrawal_status.assert_not_awaited()
     manager.vault.withdraw.assert_not_called()
@@ -631,7 +713,216 @@ async def test_rejected_subscription_never_submits_withdrawal(manager, frame):
         acknowledge=False,
     )
     with pytest.raises(TimeoutError, match="nothing was submitted"):
-        await manager.init_withdrawal(USDC, 1, target=TARGET, then_execute=True, poll_timeout=0.02)
+        await manager.init_withdrawal(
+            USDC, 1, target=TARGET, nonce=4, then_execute=True, poll_timeout=0.02
+        )
     manager.withdrawals.init_withdrawal.assert_not_awaited()
     manager.withdrawals.get_withdrawal_status.assert_not_awaited()
     manager.vault.withdraw.assert_not_called()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("live_signatures", "expected_withdrawals"),
+    [
+        pytest.param(2, [(4, CHAIN_SECS), (5, CHAIN_SECS + 1)], id="live-quorum"),
+        pytest.param(1, [], id="live-below-quorum"),
+        pytest.param(0, [(5, CHAIN_SECS + 1)], id="expired-only"),
+    ],
+)
+async def test_execute_approved_withdrawals_checks_all_approval_groups(
+    manager, live_signatures, expected_withdrawals
+):
+    manager.vault.get_withdrawal_quorum.return_value = 2
+    rows = [_approval_row(signature_count=2, nonce=4, expiry_secs=CHAIN_SECS - 1)]
+    if live_signatures:
+        rows.append(_approval_row(signature_count=live_signatures, nonce=4, expiry_secs=CHAIN_SECS))
+    rows.append(_approval_row(signature_count=2, nonce=5, expiry_secs=CHAIN_SECS + 1))
+    manager.withdrawals.get_withdrawal_status.return_value = rows
+
+    executed = await manager.execute_approved_withdrawals(User())
+
+    submitted = [
+        (call.args[0]["nonce"], call.args[3]) for call in manager.vault.withdraw.call_args_list
+    ]
+    assert submitted == expected_withdrawals
+    assert [info.nonce for info in executed] == [nonce for nonce, _ in expected_withdrawals]
+
+
+@pytest.mark.anyio
+async def test_init_withdrawal_rejects_nonce_below_withdrawal_count(manager):
+    with pytest.raises(ValueError, match="below the vault's withdrawal count 4"):
+        await manager.init_withdrawal(USDC, 1, target=TARGET, nonce=3, then_execute=True)
+
+    manager.withdrawals.init_withdrawal.assert_not_called()
+
+
+@pytest.mark.anyio
+async def test_execute_approved_withdrawals_executes_approval_at_its_expiry_second(manager):
+    approvals = [_build_approval(expiry_secs=CHAIN_SECS)]
+    manager.withdrawals.get_withdrawal_status.return_value = [
+        _build_queued_row(4, WithdrawalApproved(type="approved", approvals=approvals)),
+    ]
+    await manager.execute_approved_withdrawals(User())
+
+    assert _read_executed_nonces(manager) == [4]
+
+
+@pytest.mark.anyio
+async def test_execute_approved_withdrawals_stops_at_failed_execution(manager):
+    manager.withdrawals.get_withdrawal_status.return_value = [
+        _approval_row(nonce=4),
+        _approval_row(nonce=5),
+        _approval_row(nonce=6),
+    ]
+    manager.vault.withdraw.side_effect = [None, RuntimeError("Expired"), None]
+    with pytest.raises(RuntimeError, match="Expired"):
+        await manager.execute_approved_withdrawals(User())
+
+    assert _read_executed_nonces(manager) == [4, 5]
+
+
+def _build_stale_nonce_error(nonce: int, lowest_accepted: int) -> OmsError:
+    reason = f"withdrawal nonce {nonce} is stale; must be >= {lowest_accepted}"
+    return OmsError(
+        "CE_REJECTED",
+        "Withdrawal rejected by clearing engine",
+        400,
+        details={"reason": reason, "next_nonce": lowest_accepted},
+    )
+
+
+def _read_submitted_nonces(manager: WithdrawalManager) -> list[int]:
+    return [
+        call.args[0].inner.nonce for call in manager.withdrawals.init_withdrawal.await_args_list
+    ]
+
+
+@pytest.mark.anyio
+async def test_init_withdrawal_defaults_to_the_vault_withdrawal_count(manager):
+    info = await manager.init_withdrawal(USDC, 1, target=TARGET)
+
+    assert _read_submitted_nonces(manager) == [4]
+    assert info.nonce == 4
+
+
+@pytest.mark.anyio
+async def test_init_withdrawal_moves_a_stale_default_nonce_to_the_lowest_accepted(manager):
+    manager.withdrawals.init_withdrawal.side_effect = [_build_stale_nonce_error(4, 6), None]
+    info = await manager.init_withdrawal(USDC, 1, target=TARGET)
+
+    assert _read_submitted_nonces(manager) == [4, 6]
+    assert info.nonce == 6
+
+
+@pytest.mark.anyio
+async def test_init_withdrawal_accepts_the_reply_naming_the_signed_nonce(manager):
+    manager.withdrawals.init_withdrawal.side_effect = [_build_stale_nonce_error(4, 6), 6]
+    info = await manager.init_withdrawal(USDC, 1, target=TARGET)
+
+    assert info.nonce == 6
+
+
+@pytest.mark.anyio
+async def test_init_withdrawal_raises_a_reply_naming_another_nonce(manager):
+    manager.withdrawals.open_ws.return_value = _EventConnection(asyncio.Queue(), asyncio.Event())
+    manager.withdrawals.init_withdrawal.return_value = 5
+    with pytest.raises(RuntimeError, match="accepted withdrawal nonce 5, not the signed nonce 4"):
+        await manager.init_withdrawal(USDC, 1, target=TARGET, then_execute=True, poll_timeout=1)
+
+    manager.vault.withdraw.assert_not_called()
+
+
+@pytest.mark.anyio
+async def test_init_withdrawal_raises_a_stale_nonce_the_caller_chose(manager):
+    manager.withdrawals.init_withdrawal.side_effect = _build_stale_nonce_error(4, 6)
+    with pytest.raises(OmsError, match="CE_REJECTED"):
+        await manager.init_withdrawal(USDC, 1, target=TARGET, nonce=4)
+
+    assert _read_submitted_nonces(manager) == [4]
+
+
+@pytest.mark.anyio
+async def test_init_withdrawal_raises_a_rejection_that_is_not_a_stale_nonce(manager):
+    manager.withdrawals.init_withdrawal.side_effect = OmsError(
+        "CE_REJECTED", "Withdrawal rejected", 400, details={"reason": "insufficient balance"}
+    )
+    with pytest.raises(OmsError, match="CE_REJECTED"):
+        await manager.init_withdrawal(USDC, 1, target=TARGET)
+
+    assert _read_submitted_nonces(manager) == [4]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("next_nonce", [True, 4, 3, "6"])
+async def test_init_withdrawal_raises_a_stale_nonce_without_a_higher_one(manager, next_nonce):
+    manager.withdrawals.init_withdrawal.side_effect = _build_stale_nonce_error(4, next_nonce)
+    with pytest.raises(OmsError, match="CE_REJECTED"):
+        await manager.init_withdrawal(USDC, 1, target=TARGET)
+
+    assert _read_submitted_nonces(manager) == [4]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("then_execute", [False, True])
+async def test_init_withdrawal_raises_an_unanswered_init(manager, then_execute):
+    manager.withdrawals.open_ws.return_value = _EventConnection(asyncio.Queue(), asyncio.Event())
+    manager.withdrawals.init_withdrawal.side_effect = [
+        _build_stale_nonce_error(4, 6),
+        OmsError("TIMEOUT_UNKNOWN_STATE", "Timed out", 504),
+    ]
+    with pytest.raises(TimeoutError, match="nonce=6.*did not answer in time"):
+        await manager.init_withdrawal(
+            USDC, 1, target=TARGET, then_execute=then_execute, poll_timeout=1
+        )
+
+    manager.vault.withdraw.assert_not_called()
+
+
+@pytest.mark.anyio
+async def test_init_withdrawal_stops_following_stale_nonces_after_three_attempts(manager):
+    manager.withdrawals.init_withdrawal.side_effect = [
+        _build_stale_nonce_error(nonce, nonce + 1) for nonce in (4, 5, 6)
+    ]
+    with pytest.raises(OmsError, match="CE_REJECTED"):
+        await manager.init_withdrawal(USDC, 1, target=TARGET)
+
+    assert _read_submitted_nonces(manager) == [4, 5, 6]
+
+
+@pytest.mark.anyio
+async def test_init_withdrawal_executes_through_the_nonce_the_clearing_engine_accepted(manager):
+    manager.withdrawals.open_ws.return_value = _EventConnection(asyncio.Queue(), asyncio.Event())
+    manager.withdrawals.init_withdrawal.side_effect = [_build_stale_nonce_error(4, 5), None]
+    # Nonce 6 is approved too, but it is not this caller's to execute.
+    manager.withdrawals.get_withdrawal_status.return_value = [
+        _approval_row(nonce=4),
+        _approval_row(nonce=5),
+        _approval_row(nonce=6),
+    ]
+    info = await manager.init_withdrawal(
+        USDC, 1, target=TARGET, then_execute=True, poll_interval=0.001, poll_timeout=1
+    )
+
+    assert info.nonce == 5
+    assert _read_executed_nonces(manager) == [4, 5]
+
+
+@pytest.mark.anyio
+async def test_init_withdrawal_executes_a_lower_nonce_before_its_own_is_approved(manager):
+    manager.withdrawals.open_ws.return_value = _EventConnection(asyncio.Queue(), asyncio.Event())
+    executed_at_each_read = []
+
+    async def status(_user):
+        executed_at_each_read.append(_read_executed_nonces(manager))
+        if len(executed_at_each_read) == 1:
+            return [_approval_row(nonce=4), _build_awaiting_row(5)]
+        return [_approval_row(nonce=5)]
+
+    manager.withdrawals.get_withdrawal_status.side_effect = status
+    await manager.init_withdrawal(
+        USDC, 1, target=TARGET, nonce=5, then_execute=True, poll_interval=0.001, poll_timeout=1
+    )
+
+    assert executed_at_each_read == [[], [4]]
+    assert _read_executed_nonces(manager) == [4, 5]

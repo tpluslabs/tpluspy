@@ -103,6 +103,10 @@ class ApeBackend(EVMBackend):
     def pending_timestamp(self) -> int:
         return ManagerAccessMixin.chain_manager.pending_timestamp
 
+    @property
+    def latest_timestamp(self) -> int:
+        return ManagerAccessMixin.chain_manager.blocks.head.timestamp
+
     def get_storage(self, address: str, slot: int) -> bytes:
         return bytes(ManagerAccessMixin.chain_manager.provider.get_storage(address, slot))
 

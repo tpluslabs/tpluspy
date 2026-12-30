@@ -37,7 +37,8 @@ async def main() -> None:
         TplusApiClient(API_BASE_URL, default_user=user_a) as client_a,
         TplusApiClient(API_BASE_URL, default_user=user_b, use_ws_control=True) as client_b,
     ):
-        # The market must already exist: the gateway does not forward `POST /market/create`.
+        # The market must already exist; `client_a.oms.create_market(asset_id)` starts it when user A
+        # holds a balance of the asset.
         # Prices and quantities are `Decimal` whole units; the client scales them by the
         # market's decimals.
         # -------------------------------------------------------------------

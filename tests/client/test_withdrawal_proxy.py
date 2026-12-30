@@ -1,7 +1,7 @@
 import pytest
 
 from tplus.client.withdrawal import WithdrawalClient
-from tplus.exceptions import OmsError, ServerError
+from tplus.exceptions import OmsError, ServerError, UnreadableWithdrawalReplyError
 from tplus.model.withdrawal import CancelTransferRequest, QueuedWithdrawal, WithdrawalRequest
 
 
@@ -31,14 +31,55 @@ async def test_init_withdrawal_uses_oms_client(mock_withdrawal_client, withdrawa
 
 
 @pytest.mark.anyio
-async def test_init_withdrawal_ignores_timeout_unknown_state(
+@pytest.mark.parametrize(
+    ("reply", "nonce"),
+    (
+        pytest.param({"success": True, "nonce": 5}, 5, id="assigned"),
+        pytest.param({"success": True}, None, id="older-oms"),
+    ),
+)
+async def test_init_withdrawal_returns_the_nonce_of_the_reply(
+    mock_withdrawal_client, withdrawal_request, reply, nonce
+):
+    client, mock_request = mock_withdrawal_client
+    mock_request.return_value = reply
+
+    assert await client.init_withdrawal(withdrawal_request) == nonce
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "reply",
+    (
+        pytest.param({}, id="empty"),
+        pytest.param([], id="not-an-object"),
+        pytest.param({"nonce": 5}, id="no-success"),
+        pytest.param({"success": 1, "nonce": 5}, id="success-not-a-bool"),
+        pytest.param({"success": True, "nonce": True}, id="bool-nonce"),
+        pytest.param({"success": True, "nonce": 4.0}, id="float-nonce"),
+        pytest.param({"success": True, "nonce": -1}, id="negative-nonce"),
+    ),
+)
+async def test_init_withdrawal_refuses_a_reply_it_cannot_read(
+    mock_withdrawal_client, withdrawal_request, reply
+):
+    client, mock_request = mock_withdrawal_client
+    mock_request.return_value = reply
+
+    with pytest.raises(UnreadableWithdrawalReplyError, match="outcome unknown"):
+        await client.init_withdrawal(withdrawal_request)
+
+
+@pytest.mark.anyio
+async def test_init_withdrawal_raises_timeout_unknown_state(
     mock_withdrawal_client, withdrawal_request
 ):
     client, mock_request = mock_withdrawal_client
     mock_request.side_effect = ServerError(
         code="TIMEOUT_UNKNOWN_STATE", message="Timed out", status_code=504
     )
-    await client.init_withdrawal(withdrawal_request)
+    with pytest.raises(OmsError, match="TIMEOUT_UNKNOWN_STATE"):
+        await client.init_withdrawal(withdrawal_request)
 
 
 @pytest.mark.anyio

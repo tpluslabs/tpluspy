@@ -61,8 +61,9 @@ and a WebSocket handshake refused with `401`, refresh only that service's token
 and retry once. Every other refusal propagates to the caller, such as a `403`
 for a missing permission or a routing failure such as `503`.
 
-Pass `use_ws_control=True` to submit order mutations over the OMS `/control`
-WebSocket. Exiting the facade's context closes that socket and the shared HTTP
+Pass `use_ws_stream=True` to submit order mutations over the OMS `/stream`
+WebSocket (`use_ws_control=True` uses `/control`, which is deprecated, replaced by
+`/stream`). Exiting the facade's context closes that socket and the shared HTTP
 connection. TLS certificates are validated by default. The examples
 [`rest_usage.py`](examples/rest_usage.py) and
 [`two_users_trade.py`](examples/two_users_trade.py) take the gateway URL from
@@ -380,7 +381,7 @@ create step waits for its order to fill; a trigger order does not wait by defaul
 does. A missing `order_id` or `nonce` is
 generated when the step is sent. A transfer into or out of funding (account 0) names the token by
 address, never an asset index. A full-balance transfer moves the balance shown when its step runs,
-to 10 decimals. An amend with no expected revision uses the revision an earlier step of the batch
+to 18 decimals. An amend with no expected revision uses the revision an earlier step of the batch
 moved the order to.
 Sync orders are not batch steps, because they settle after matching.
 
@@ -403,8 +404,8 @@ Each result also carries what is needed to reconcile it by hand: `order_id`, `re
 #### WebSocket Streaming
 
 To maintain a local orderbook, subscribe to the depth stream and buffer its diffs before calling
-`await md_client.get_orderbook_snapshot(example_asset, limit=-1)`. The default snapshot covers up to
-50 levels per side. Follow the [depth synchronization guide](https://docs.tplus.cx/guides/market-data-client#raw-depth-sync)
+`await md_client.get_orderbook_snapshot(example_asset, limit=-1)`, the complete book, as when `limit`
+is omitted. Follow the [depth synchronization guide](https://docs.tplus.cx/guides/market-data-client#raw-depth-sync)
 for sequence gaps and resets.
 
 ```python
@@ -431,6 +432,28 @@ async for trade in md_client.stream_finalized_trades():
 # client.stream_orders() -> OrderEvent
 # client.stream_klines(asset_id) -> Timebar
 ```
+
+#### Deprecated OMS WebSocket endpoints
+
+The OMS `/control` socket and the separate OMS event streams are deprecated,
+replaced by `/stream` (they work unchanged; no removal date is set). Use
+`OrderBookClient(use_ws_stream=True)`: order mutations go over `/stream`, and
+`subscribe_stream([...])` with `stream_events()` replaces the per-stream methods:
+
+| Deprecated | Endpoint | `/stream` channel |
+| --- | --- | --- |
+| `use_ws_control=True` | `/control` | control requests (`use_ws_stream=True`) |
+| `stream_orders` | `/orders` | `orders` |
+| `stream_user_trade_events` | `/trades/user/events/{user_id}` | `user-trades` |
+| `stream_user_finalized_trades`, `stream_user_trades` | `/trades/user/{user_id}` | `user-finalized-trades` |
+| `stream_user_positions` | `/positions/ws/{user_id}` | `positions` |
+| `stream_user_events` | `/account/events/{user_id}` | `user-events` |
+| `stream_sync_fills` | `/sync/pending-fills` | `pending-fills` |
+
+`account-stats` and `at_risk` have no per-stream method here; read them on
+`/stream` too. `stream_intent` (`/intent/ws`) is not deprecated: intent aggregates
+per OMS, and `/stream` is refused on an OMS that does not manage the user. The
+market-data streams are not affected.
 
 See `examples/websocket_usage.py` for a runnable demonstration using `asyncio.gather` to run multiple streams concurrently.
 
@@ -486,3 +509,15 @@ Out[3]: '0x467a95fC5359edE5d5dDc4f10A1F4B680694858E'
 
 See [`docs/userguides/contracts.md`](docs/userguides/contracts.md) for the full
 guide, including accounts, settlements, and the higher-level managers.
+
+#### Deposit addresses
+
+`DepositManager.verify_deposit_address` is a client-side check against the chain, run before you
+send funds to a deposit address from the deposit sweeper. It checks, in order, that the manager is
+on the address's chain, that the address has a factory, that the vault approves the factory as a
+depositor, that the factory deposits into this vault, that the factory derives the address for the
+user and index, and that the factory's beta gate admits the user. A refusal raises
+`DepositAddressError` with a `code`, and a wrong chain or a missing factory raises
+`DepositAddressWrongChainError` or `DepositAddressNoFactoryError`. From the CLI, run
+`tplus verify-deposit-address`. See
+[`examples/verify_deposit_address.py`](examples/verify_deposit_address.py).

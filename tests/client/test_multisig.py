@@ -107,7 +107,9 @@ async def test_add_multisig_signer_authenticates_before_fetching_request_nonce(
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("max_multisig_permission_level", [None, "low", "medium", "high"])
+@pytest.mark.parametrize(
+    "max_multisig_permission_level", [None, "read_only", "low", "medium", "high"]
+)
 async def test_add_multisig_signer_signs_max_multisig_permission_level_only_when_given(
     build_oms_client, max_multisig_permission_level, mock_oms
 ):

@@ -49,9 +49,13 @@ ORDER_QUANTITY = Decimal("0.5")
 EXAMPLE_TOKEN = "0x58372ab62269A52fA636aD7F200d93999595DCAF"
 EXAMPLE_TOKEN_HEX = EXAMPLE_TOKEN.removeprefix("0x")
 EXAMPLE_TOKEN_ADDRESS32 = EXAMPLE_TOKEN_HEX.lower().ljust(64, "0")
-EXAMPLE_USD_TOKEN = "0x62622E77D1349Face943C6e7D5c01C61465FE1dc"
-EXAMPLE_USD_TOKEN_ADDRESS32 = EXAMPLE_USD_TOKEN.removeprefix("0x").lower().ljust(64, "0")
 SEPOLIA_CHAIN_ID = 11_155_111
+DEPOSIT_ADDRESS_INDEX = 3
+
+
+@pytest.fixture(scope="session")
+def deposit_address_index() -> int:
+    return DEPOSIT_ADDRESS_INDEX
 
 
 @pytest.fixture(scope="session")
@@ -102,7 +106,7 @@ def password() -> str:
 
 @pytest.fixture(scope="session")
 def usd_token() -> str:
-    """USDC on Ethereum, a token address a transfer into or out of funding names."""
+    """USDC on Ethereum."""
     return USD_TOKEN
 
 
@@ -204,17 +208,6 @@ def example_token_address32() -> str:
 @pytest.fixture(scope="session")
 def example_token_sepolia_asset() -> AssetAddress:
     return AssetAddress.from_evm_address(EXAMPLE_TOKEN, SEPOLIA_CHAIN_ID)
-
-
-@pytest.fixture(scope="session")
-def example_usd_token() -> str:
-    """The test ERC-20 the first Sepolia registry listed at asset index 0, the USD asset."""
-    return EXAMPLE_USD_TOKEN
-
-
-@pytest.fixture(scope="session")
-def example_usd_token_address32() -> str:
-    return EXAMPLE_USD_TOKEN_ADDRESS32
 
 
 @pytest.fixture

@@ -134,8 +134,8 @@ CLI rules:
 ## Step 4 — Operator provisions & signer separation (before automated trading)
 
 1. **Operator provisions (if needed):** Remind the user that DMM status (`is_mm`), dedicated OMS/MDS, IP allowlisting, settler/sync-book approval, and XVM are coordinated with Tplus separately.
-   - **Dedicated OMS timing:** User ownership binds permanently to the first OMS that processes an order request or opens `/control` or `/stream` for a user ID (other OMS instances return `421 MANAGED_BY_ANOTHER_OMS`). Request dedicated OMS before any write or `/control`/`/stream` connect on a shared OMS, or use a separate test key first.
-2. **Optional `low`-capped bot signer (explicit user approval required):** Keep the master or EVM wallet key off automated trading hosts by registering a `low`-capped Ed25519 signer (orders, transfers and position clears; no withdrawals or replacement of the account multisig) and acting through `DelegatedUser(account_id, bot_signer)`. Choose an authorized signer weight that meets the account's Low threshold, then read back the signer and verify a request using that identity. A Low-capped signer may add another signer capped at or below Low. See `reference/tpluspy-primer.md`.
+   - **Dedicated OMS timing:** User ownership binds permanently to the first OMS that processes an order request or opens `/control` or `/stream` for a user ID with a token that is not read-only (other OMS instances return `421 MANAGED_BY_ANOTHER_OMS`). Request dedicated OMS before any write or `/control`/`/stream` connect on a shared OMS, or use a separate test key first.
+2. **Optional `low`-capped bot signer (explicit user approval required):** Keep the master or EVM wallet key off automated trading hosts by registering a `low`-capped Ed25519 signer (orders, transfers and position clears; no withdrawals or replacement of the account multisig) and acting through `DelegatedUser(account_id, bot_signer)`. Choose an authorized signer weight that meets the account's Low threshold, then read back the signer and verify a request using that identity. A Low-capped signer may add another signer capped at Low. See `reference/tpluspy-primer.md`.
 
 ## Step 5 — Funding account transfer (`0 -> 1`, requires explicit human approval)
 
@@ -155,7 +155,7 @@ Use `reference/tpluspy-primer.md` for verified SDK snippets.
 2. **Market readiness:** `oms.get_market(asset)` (`book_price_decimals`, `book_quantity_decimals`) and `GET /market/{asset}/ready` (`ready == True`).
 3. **MDS depth freshness:** `mds.get_orderbook_snapshot(asset)` -> verify `not depth.stale` and note best bid/ask.
 4. **Margin health:** `oms.get_user_margin_info(sub_account=1, include_positions=True)` -> verify `above_im_requirement == True` and `margin_calls == []`.
-5. **Trade simulation (SDK/API only; no CLI command):** `oms.init_trade_simulation(sub_account=1, asset_id=asset, is_buy=True, size="...", limit_price="...", trade_type="margin")` -> verify `trade_accepted == True`.
+5. **Trade simulation (SDK/API only; no CLI command):** `oms.init_trade_simulation(sub_account=1, asset_id=asset, is_buy=True, size="...", limit_price="...", trade_type="margin")` with `size` a multiple of the market's `min_order_size` and `size * limit_price >= min_order_value` -> verify `trade_accepted == True`; on `False`, report `rejection_reason`.
 
 ### 6b. Optional live passive quote & cancel drill (explicit human approval required)
 Only after Step 6a passes and the user approves the exact market, off-market passive price, and quantity:

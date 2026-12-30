@@ -66,6 +66,7 @@ class TestParseUserEvent:
         event = parse_user_event(raw)
         assert isinstance(event, InterestEpochOccurred)
         payment = event.payments["1"][1]
+        assert payment.gross is None
         assert payment.funding_amount == Decimal("-12.5")
         assert payment.quote_borrow_interest_amount == Decimal("0.75")
         assert payment.funding_rate == Decimal("0.0001")
@@ -77,7 +78,7 @@ class TestParseUserEvent:
         raw = {
             "DepositLanded": {
                 "user": "ab" * 32,
-                "asset": "1",
+                "asset": "01" * 32 + "@000000000000000001",
                 "amount": "1500000000000000000",
                 "chain_id": "000000000000000001",
                 "deposit_nonce": 42,
@@ -159,7 +160,7 @@ def test_withdrawal_expired_decodes():
         {
             "WithdrawalExpired": {
                 "user": "ab" * 32,
-                "asset": "2",
+                "asset": "01" * 32 + "@000000000000000001",
                 "amount": "10",
                 "chain_id": "000000000000000001",
                 "withdrawal_nonce": 3,
@@ -195,3 +196,73 @@ def test_signature_hint_decodes():
     payload["asset"] = "not-an-address"
     with pytest.raises(ValueError):
         parse_user_event({"WithdrawalSignatureAvailable": payload})
+
+
+def test_gross_interest_payments_keep_opposing_flows_and_legacy_absence():
+    import json
+    from pathlib import Path
+
+    fixture = Path(__file__).parents[1] / "fixtures" / "mds-user-activities.json"
+    epoch = next(v for v in json.loads(fixture.read_text()) if "InterestEpochOccurred" in v)
+    event = parse_user_event(epoch)
+    assert isinstance(event, InterestEpochOccurred)
+    payment = event.payments["7"][1]
+    gross = payment.gross
+    assert gross is not None
+    assert payment.funding_amount == Decimal("-12.5")
+    assert gross.protocol_funding_credit == Decimal("2.5")
+    assert payment.funding_amount - gross.protocol_funding_credit == Decimal("-15")
+    assert payment.borrow_interest_amount == (
+        gross.borrow_interest_received - gross.borrow_interest_paid
+    )
+    assert payment.quote_borrow_interest_amount == (
+        gross.quote_borrow_interest_received - gross.quote_borrow_interest_paid
+    )
+    assert event.payments["7"][2].gross is None
+    tiny = event.payments["9"][1]
+    assert tiny.funding_amount == Decimal("0.000000000000000001")
+    assert tiny.gross is not None
+    assert tiny.gross.protocol_funding_credit == 0
+    assert tiny.gross.borrow_interest_paid == tiny.gross.borrow_interest_received == 1
+
+
+def test_parse_account_request_events_from_the_shared_fixture():
+    """Every account request kind that the history feed and the stream carry parses."""
+    import json
+    from pathlib import Path
+
+    from tplus.model.user_event import (
+        MultisigConfigChanged,
+        SubAccountCreated,
+        TransferIntentQueued,
+        WithdrawalApproved,
+    )
+
+    fixture = Path(__file__).parents[1] / "fixtures" / "mds-user-activities.json"
+    kinds = {
+        "WithdrawalRequested",
+        "WithdrawalApproved",
+        "TransferIntentQueued",
+        "SubAccountCreated",
+        "MultisigConfigChanged",
+    }
+    parsed = {
+        variant: parse_user_event(item)
+        for item in json.loads(fixture.read_text())
+        if (variant := next(iter(item))) in kinds
+    }
+    assert {variant: type(event).__name__ for variant, event in parsed.items()} == {
+        kind: kind for kind in kinds
+    }
+    # The asserts on the type narrow the union for mypy.
+    approved = parsed["WithdrawalApproved"]
+    assert isinstance(approved, WithdrawalApproved) and approved.withdrawal_nonce == 14
+    queued = parsed["TransferIntentQueued"]
+    assert isinstance(queued, TransferIntentQueued)
+    assert queued.nonce == 15 and queued.progress.remaining_principal == "10"
+    created = parsed["SubAccountCreated"]
+    assert isinstance(created, SubAccountCreated)
+    assert created.kind == {"Isolated": {"asset": 7}}
+    changed = parsed["MultisigConfigChanged"]
+    assert isinstance(changed, MultisigConfigChanged)
+    assert changed.change == "signer_added" and changed.config_nonce == 3

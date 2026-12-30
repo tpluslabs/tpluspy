@@ -221,7 +221,7 @@ def shard_gateway(request):
             body = AuthRequestBody.model_validate_json(req.content)
             assert body.user_id == state.user.public_key
             assert body.nonce == nonce
-            state.user.vk.verify(bytes(body.signature), nonce.encode())
+            state.user.vk.verify(bytes(body.signature), f"{service}.login.v1:{nonce}".encode())
             state.generations[service] += 1
             return httpx.Response(
                 200,

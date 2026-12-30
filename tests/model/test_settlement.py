@@ -16,11 +16,10 @@ class TestInnerSettlementRequest:
         user,
         example_token,
         example_token_address32,
-        example_usd_token,
-        example_usd_token_address32,
+        usd_token_asset,
     ):
         request = InnerSettlementRequest.from_raw(
-            example_usd_token,
+            usd_token_asset.evm_address,
             100,
             6,
             example_token,
@@ -32,16 +31,16 @@ class TestInnerSettlementRequest:
             7,
             mode=SettlementMode.MARGIN,
         )
-        assert request.asset_in == example_usd_token_address32
+        assert request.asset_in == usd_token_asset.address
         assert request.amount_in == 100_000_000_000_000  # normalized
         assert request.asset_out == example_token_address32
         assert request.amount_out == 100
         assert request.chain_id == CHAIN_ID
         assert request.nonce == 7
 
-    def test_from_raw_with_expires_at(self, user, example_token, example_usd_token):
+    def test_from_raw_with_expires_at(self, user, example_token, usd_token_asset):
         request = InnerSettlementRequest.from_raw(
-            example_usd_token,
+            usd_token_asset.evm_address,
             100,
             6,
             example_token,
@@ -57,9 +56,9 @@ class TestInnerSettlementRequest:
         assert request.expires_at == 1_700_000_000_000_000_000
         assert request.settler == user.public_key
 
-    def test_from_raw_with_max_fee(self, user, example_token, example_usd_token):
+    def test_from_raw_with_max_fee(self, user, example_token, usd_token_asset):
         request = InnerSettlementRequest.from_raw(
-            example_usd_token,
+            usd_token_asset.evm_address,
             100,
             6,
             example_token,
@@ -76,25 +75,23 @@ class TestInnerSettlementRequest:
 
 class TestTxSettlementRequest:
     @pytest.fixture(scope="session")
-    def settlement(self, user, example_token, example_usd_token):
+    def settlement(self, user, example_token, usd_token_asset):
         return {
             "tplus_user": user.public_key,
             "sub_account_index": 0,
             "settler": user.public_key,
-            **get_base_settlement_data(example_token, example_usd_token),
+            **get_base_settlement_data(example_token, usd_token_asset.evm_address),
             "chain_id": CHAIN_ID,
             "nonce": 7,
         }
 
-    def test_signing_payload(
-        self, settlement, user, example_token_address32, example_usd_token_address32
-    ):
+    def test_signing_payload(self, settlement, user, example_token_address32, usd_token_asset):
         """
         Show we serialize to the JSON the clearing-engine expects.
         """
         settlement = TxSettlementRequest(inner=settlement, signature=[])
         actual = settlement.signing_payload()
-        expected = f'{{"tplus_user":"{user.public_key}","sub_account_index":0,"settler":"{user.public_key}","mode":"margin","asset_in":"{example_token_address32}","amount_in":"11478827000000000000","asset_out":"{example_usd_token_address32}","amount_out":"2500000000000000","chain_id":"000000000000aa36a7","nonce":7,"expires_at":null,"max_fee":null,"protocol_version":3}}'
+        expected = f'{{"tplus_user":"{user.public_key}","sub_account_index":0,"settler":"{user.public_key}","mode":"margin","asset_in":"{example_token_address32}","amount_in":"11478827000000000000","asset_out":"{usd_token_asset.address}","amount_out":"2500000000000000","chain_id":"000000000000aa36a7","nonce":7,"expires_at":null,"max_fee":null,"protocol_version":3}}'
         assert actual == expected
 
         # Show it is the same as the inner version.
@@ -102,25 +99,25 @@ class TestTxSettlementRequest:
         assert actual == expected
 
     def test_bounded_signing_payload(
-        self, settlement, user, example_token_address32, example_usd_token_address32
+        self, settlement, user, example_token_address32, usd_token_asset
     ):
         """
         Version 3 signs the fee bound as the decimal string the wire carries.
         """
         inner = InnerSettlementRequest.model_validate({**settlement, "max_fee": 25})
         actual = TxSettlementRequest(inner=inner, signature=[]).signing_payload()
-        expected = f'{{"tplus_user":"{user.public_key}","sub_account_index":0,"settler":"{user.public_key}","mode":"margin","asset_in":"{example_token_address32}","amount_in":"11478827000000000000","asset_out":"{example_usd_token_address32}","amount_out":"2500000000000000","chain_id":"000000000000aa36a7","nonce":7,"expires_at":null,"max_fee":"25","protocol_version":3}}'
+        expected = f'{{"tplus_user":"{user.public_key}","sub_account_index":0,"settler":"{user.public_key}","mode":"margin","asset_in":"{example_token_address32}","amount_in":"11478827000000000000","asset_out":"{usd_token_asset.address}","amount_out":"2500000000000000","chain_id":"000000000000aa36a7","nonce":7,"expires_at":null,"max_fee":"25","protocol_version":3}}'
         assert actual == expected
 
     def test_version_two_signing_payload(
-        self, settlement, user, example_token_address32, example_usd_token_address32
+        self, settlement, user, example_token_address32, usd_token_asset
     ):
         """
         Version 2 signs the layout without the bound, and cannot carry one.
         """
         inner = InnerSettlementRequest.model_validate({**settlement, "protocol_version": 2})
         actual = TxSettlementRequest(inner=inner, signature=[]).signing_payload()
-        expected = f'{{"tplus_user":"{user.public_key}","sub_account_index":0,"settler":"{user.public_key}","mode":"margin","asset_in":"{example_token_address32}","amount_in":"11478827000000000000","asset_out":"{example_usd_token_address32}","amount_out":"2500000000000000","chain_id":"000000000000aa36a7","nonce":7,"expires_at":null,"protocol_version":2}}'
+        expected = f'{{"tplus_user":"{user.public_key}","sub_account_index":0,"settler":"{user.public_key}","mode":"margin","asset_in":"{example_token_address32}","amount_in":"11478827000000000000","asset_out":"{usd_token_asset.address}","amount_out":"2500000000000000","chain_id":"000000000000aa36a7","nonce":7,"expires_at":null,"protocol_version":2}}'
         assert actual == expected
 
         bounded = InnerSettlementRequest.model_validate(
@@ -130,7 +127,7 @@ class TestTxSettlementRequest:
             bounded.signing_payload()
 
     def test_legacy_signing_payload(
-        self, settlement, user, example_token_address32, example_usd_token_address32
+        self, settlement, user, example_token_address32, usd_token_asset
     ):
         """
         Version 1 is what clients predating ``protocol_version`` signed: ``mm_pubkey``
@@ -139,7 +136,7 @@ class TestTxSettlementRequest:
         inner = InnerSettlementRequest.model_validate({**settlement, "protocol_version": 1})
         settlement = TxSettlementRequest(inner=inner, signature=[])
         actual = settlement.signing_payload()
-        expected = f'{{"tplus_user":"{user.public_key}","sub_account_index":0,"settler":"{user.public_key}","mode":"margin","asset_in":"{example_token_address32}","amount_in":"11478827000000000000","asset_out":"{example_usd_token_address32}","amount_out":"2500000000000000","chain_id":"000000000000aa36a7","nonce":7,"expires_at":null,"mm_pubkey":null}}'
+        expected = f'{{"tplus_user":"{user.public_key}","sub_account_index":0,"settler":"{user.public_key}","mode":"margin","asset_in":"{example_token_address32}","amount_in":"11478827000000000000","asset_out":"{usd_token_asset.address}","amount_out":"2500000000000000","chain_id":"000000000000aa36a7","nonce":7,"expires_at":null,"mm_pubkey":null}}'
         assert actual == expected
 
     def test_create_signed(self, settlement, user):

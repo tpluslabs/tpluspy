@@ -136,3 +136,32 @@ async def test_cancel_orders_sends_one_batch(mock_client):
         1,
         ["200"],
     )
+
+
+@pytest.mark.anyio
+async def test_cancel_all_names_the_sub_account_only_when_given(mock_client):
+    client, request = mock_client
+    request.return_value = {"status": "accepted"}
+
+    await client.cancel_all_orders()
+    assert request.call_args.args[:2] == ("DELETE", "/orders/cancel-all")
+    assert request.call_args.kwargs["params"] is None
+
+    await client.cancel_all_orders(sub_account=2)
+    assert request.call_args.kwargs["params"] == {"sub_account": 2}
+
+    await client.cancel_all_orders_for_asset(AssetIdentifier("200"), sub_account=2)
+    assert request.call_args.args[:2] == ("DELETE", "/orders/cancel-all/200")
+    assert request.call_args.kwargs["params"] == {"sub_account": 2}
+
+
+@pytest.mark.anyio
+async def test_cancel_all_after_posts_the_countdown(mock_client):
+    client, request = mock_client
+    request.return_value = {"deadline_ms": 1234}
+
+    response = await client.cancel_all_after(2, 30_000)
+
+    assert request.call_args.args[:2] == ("POST", "/orders/cancel-all/after")
+    assert request.call_args.kwargs["json_data"] == {"sub_account": 2, "timeout_ms": 30_000}
+    assert response.deadline_ms == 1234

@@ -32,6 +32,7 @@ class TplusApiClient(AuthenticatedClient):
     and the shared HTTP connection. Pass ``use_ws_stream=True`` to use the ``/stream``
     WebSocket instead, which also carries the event channels subscribed with
     ``oms.subscribe_stream``.
+    ``/control`` is deprecated, replaced by ``/stream``: prefer ``use_ws_stream=True``.
     """
 
     def __init__(

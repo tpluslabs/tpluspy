@@ -16,6 +16,7 @@ from typing import Any, cast
 from pydantic import BaseModel, ConfigDict, Field
 
 from tplus.model.asset_identifier import Address32
+from tplus.model.transfer import TradingAccountKind
 from tplus.model.types import ChainID
 
 
@@ -178,6 +179,16 @@ class MarginCallUpdated(BaseModel):
     timestamp_ns: int
 
 
+class GrossInterestPayment(BaseModel):
+    """Borrow interest and any protocol credit included in signed funding, in USD."""
+
+    borrow_interest_paid: Decimal = Field(ge=0)
+    borrow_interest_received: Decimal = Field(ge=0)
+    quote_borrow_interest_paid: Decimal = Field(ge=0)
+    quote_borrow_interest_received: Decimal = Field(ge=0)
+    protocol_funding_credit: Decimal = Field(default=Decimal(0), ge=0)
+
+
 class InterestPayment(BaseModel):
     """One market's interest flows on one sub-account for an epoch.
 
@@ -195,6 +206,8 @@ class InterestPayment(BaseModel):
     funding_rate: Decimal
     borrow_rate: Decimal
     quote_borrow_rate: Decimal
+    # Older receipts do not separate borrowing from lending or identify protocol credits.
+    gross: GrossInterestPayment | None = None
 
 
 class InterestEpochOccurred(BaseModel):
@@ -227,6 +240,79 @@ class SyncBookCreated(BaseModel):
     timestamp_ns: int
 
 
+class WithdrawalRequested(BaseModel):
+    """The clearing engine accepted a withdrawal request and locked its amount.
+
+    ``withdrawal_nonce`` is the nonce the clearing engine resolved, also when the request
+    omitted it; the withdrawal's later events carry the same ``chain_id`` and nonce.
+    """
+
+    user: str
+    asset: str
+    amount: str  # U256 in INVENTORY_DECIMALS (1e18).
+    chain_id: ChainID
+    withdrawal_nonce: int
+    timestamp_ns: int
+
+
+class WithdrawalApproved(BaseModel):
+    """A checkpoint approved the withdrawal and the clearing engine leader signed it.
+
+    Collect the signatures from ``GET /withdrawal/status/{user_id}``; each carries the expiry
+    it can be executed on chain until.
+    """
+
+    user: str
+    asset: str
+    amount: str  # U256 in INVENTORY_DECIMALS (1e18).
+    chain_id: ChainID
+    withdrawal_nonce: int
+    timestamp_ns: int
+
+
+class TransferIntentQueued(BaseModel):
+    """The clearing engine queued a transfer request instead of filling it at once.
+
+    Its fills (``SubAccountAssetTransferred``) and its end (``TransferRemainderEnded``)
+    carry the same source account and ``nonce``.
+    """
+
+    user: str
+    source_sub_account_index: int
+    target_sub_account_index: int
+    asset: str
+    amount: str  # U256, in the debited balance's units as signed.
+    nonce: int
+    progress: RedemptionProgress
+    matures_at_ns: int
+    timestamp_ns: int
+
+
+class SubAccountCreated(BaseModel):
+    """A transfer created this trading account; its transfer follows with the same nonce."""
+
+    user: str
+    sub_account_index: int
+    kind: TradingAccountKind
+    nonce: int
+    timestamp_ns: int
+
+
+class MultisigConfigChanged(BaseModel):
+    """A request changed the account multisig config.
+
+    ``change`` is ``"signer_added"`` or ``"config_replaced"``; ``config`` is the whole
+    config after the change, and ``config_nonce`` increases with every change. The initial
+    config a deposit installs emits no event.
+    """
+
+    user: str
+    change: str
+    config_nonce: int
+    config: dict[str, Any]
+    timestamp_ns: int
+
+
 UserActivityEvent = (
     DepositLanded
     | WithdrawalCompleted
@@ -239,6 +325,11 @@ UserActivityEvent = (
     | MarginCallUpdated
     | InterestEpochOccurred
     | SyncBookCreated
+    | WithdrawalRequested
+    | WithdrawalApproved
+    | TransferIntentQueued
+    | SubAccountCreated
+    | MultisigConfigChanged
 )
 
 
@@ -254,6 +345,11 @@ _VARIANTS: dict[str, type[BaseModel]] = {
     "MarginCallUpdated": MarginCallUpdated,
     "InterestEpochOccurred": InterestEpochOccurred,
     "SyncBookCreated": SyncBookCreated,
+    "WithdrawalRequested": WithdrawalRequested,
+    "WithdrawalApproved": WithdrawalApproved,
+    "TransferIntentQueued": TransferIntentQueued,
+    "SubAccountCreated": SubAccountCreated,
+    "MultisigConfigChanged": MultisigConfigChanged,
 }
 
 

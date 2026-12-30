@@ -15,6 +15,14 @@ def _approval(nonce: int) -> SettlementApproval:
         {
             "inner": {"nonce": nonce, "signature": "00"},
             "expiry": 1,
+            "chain_id": "000000000000aa36a7",
+            "vault": "4444444444444444444444444444444444444444444444444444444444444444",
+            "tplus_user": "5555555555555555555555555555555555555555555555555555555555555555",
+            "sub_account_index": 0,
+            "settler": "5555555555555555555555555555555555555555555555555555555555555555",
+            "mode": "spot",
+            "asset_in": "6666666666666666666666666666666666666666666666666666666666666666",
+            "asset_out": "7777777777777777777777777777777777777777777777777777777777777777",
             "amount_in": "1000000",
             "amount_out": "500000",
             "conversion": {
@@ -53,11 +61,11 @@ def _build_manager(approvals: list[SettlementApproval]) -> SettlementManager:
 
 
 @pytest.fixture(scope="session")
-def settle_args(example_token_address32, example_usd_token_address32):
+def settle_args(example_token_address32, usd_token_asset):
     return {
         "asset_in": example_token_address32,
         "amount_in": Amount(amount=1_000_000, decimals=6),
-        "asset_out": example_usd_token_address32,
+        "asset_out": usd_token_asset.address,
         "amount_out": Amount(amount=500_000, decimals=6),
     }
 

@@ -20,7 +20,7 @@ from tplus.model.approval import SettlementApproval
 from tplus.model.settlement import SettlementMode, TxSettlementRequest
 from tplus.model.types import ChainID, UserPublicKey
 from tplus.utils.amount import Amount
-from tplus.utils.user import to_user, to_user_public_key
+from tplus.utils.user import to_user
 from tplus.utils.user.decrypt import decrypt_ed25519_sealed
 
 if TYPE_CHECKING:
@@ -418,11 +418,7 @@ class SettlementApprovalHandler:
     ) -> None:
         # A bare public key cannot decrypt, so those approvals stay on the default user's key.
         signer = to_user(user) if user is not None and not isinstance(user, str) else None
-        user = (
-            to_user_public_key(user)
-            if user is not None
-            else (await self.settlement_manager.resolve_default_user()).public_key
-        )
+        user = await self.settlement_manager.resolve_user_public_key(user)
         self.logger.info(f"Starting approval handler for user {user}")
 
         pending_settlements = pending_settlements or {}

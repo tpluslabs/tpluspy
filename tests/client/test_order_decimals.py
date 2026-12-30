@@ -10,7 +10,7 @@ from tplus.utils.user import User
 
 
 @pytest.fixture(scope="session")
-def book_units_order_request(asset_id) -> CreateOrderRequest:
+def book_units_order_request(market_asset) -> CreateOrderRequest:
     return create_limit_order_ob_request_payload(
         quantity=1_500,
         price=10_540_025,
@@ -18,7 +18,7 @@ def book_units_order_request(asset_id) -> CreateOrderRequest:
         signer=User(),
         book_quantity_decimals=4,
         book_price_decimals=2,
-        asset_identifier=asset_id,
+        asset_identifier=market_asset,
         order_id="book-units",
     )
 
@@ -85,7 +85,7 @@ def book_units_order_request(asset_id) -> CreateOrderRequest:
 )
 async def test_create_order_scales_decimal_by_book_decimals(
     build_order_client,
-    asset_id,
+    market_asset,
     method,
     price_decimals,
     quantity_decimals,
@@ -95,7 +95,7 @@ async def test_create_order_scales_decimal_by_book_decimals(
 ):
     client, order_book = build_order_client(price_decimals, quantity_decimals)
 
-    await getattr(client, method)(side="Buy", asset_id=asset_id, **order_kwargs)
+    await getattr(client, method)(side="Buy", asset_id=market_asset, **order_kwargs)
 
     field = order_book.orders[0]["order"]["details"]
     for key in field_path:
@@ -174,12 +174,12 @@ async def test_create_order_scales_decimal_by_book_decimals(
     ],
 )
 async def test_create_order_refuses_unscalable_value(
-    build_order_client, asset_id, method, order_kwargs, field, error_match
+    build_order_client, market_asset, method, order_kwargs, field, error_match
 ):
     client, order_book = build_order_client(2, -3)
 
     with pytest.raises(ScaleError, match=f"^{field} .*{error_match}") as error:
-        await getattr(client, method)(side="Buy", asset_id=asset_id, **order_kwargs)
+        await getattr(client, method)(side="Buy", asset_id=market_asset, **order_kwargs)
 
     assert error.value.field == field
     assert order_book.orders == []
@@ -250,7 +250,7 @@ async def test_create_order_refuses_unscalable_value(
     ],
 )
 async def test_to_book_units_refuses_non_decimal(
-    build_order_client, asset_id, method, order_kwargs, raw_method
+    build_order_client, market_asset, method, order_kwargs, raw_method
 ):
     client, order_book = build_order_client(2, 4)
 
@@ -258,7 +258,7 @@ async def test_to_book_units_refuses_non_decimal(
         ScaleError,
         match=f"must be a Decimal in whole units; .*pass it to {raw_method}$",
     ):
-        await getattr(client, method)(asset_id=asset_id, **order_kwargs)
+        await getattr(client, method)(asset_id=market_asset, **order_kwargs)
 
     assert order_book.orders == []
 

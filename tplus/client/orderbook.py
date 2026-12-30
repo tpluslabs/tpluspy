@@ -27,6 +27,7 @@ from tplus.model.batch_order import (
     BatchCreateOrderRequestResponse,
     BatchReplaceOrderRequest,
     BatchReplaceOrderRequestResponse,
+    CancelAllAfterResponse,
     CancelAllOrdersResponse,
     SingleOrderStatusFromBatch,
     parse_batch_amend_response,
@@ -45,7 +46,13 @@ from tplus.model.intent import (
     parse_intent_aggregate_update,
 )
 from tplus.model.limit_order import GTC, GTD, IOC
-from tplus.model.market import Market, MarketsPage, MarketTypeFilter, parse_market
+from tplus.model.market import (
+    Market,
+    MarketResponse,
+    MarketsPage,
+    MarketTypeFilter,
+    parse_market,
+)
 from tplus.model.market_order import (
     MarketBaseQuantity,
     MarketQuoteQuantity,
@@ -95,6 +102,7 @@ from tplus.model.trades import (
 from tplus.model.transfer import TradingAccountKind
 from tplus.model.types import MULTISIG_PERMISSION_LEVELS, U64_MAX, MultisigPermissionLevel
 from tplus.model.user_event import UserActivityEvent, parse_user_event
+from tplus.model.user_fee_tiers import UserTradingFeeTiers
 from tplus.model.user_margin import (
     UserMarginInfo,
     parse_user_margin_info,
@@ -124,6 +132,9 @@ from tplus.utils.signing import (
 from tplus.utils.user import DelegatedUser, User, to_user
 
 CONTROL_WS_MAX_ATTEMPTS = 5
+# The OMS waits on the clearing engine, then up to 20 s for the orderbook to start a market and
+# up to 20 s for it to become active.
+MARKET_CREATE_TIMEOUT = 60.0
 # The handshake already re-authenticated and retried a 401, and a 403 is a
 # permission refusal: neither gets better with more attempts.
 CONTROL_WS_MAX_ATTEMPTS_BY_STATUS = {401: 1, 403: 1}
@@ -196,6 +207,10 @@ class OrderBookClient(AuthenticatedClient):
     Extra keyword-arguments for the underlying ``websockets.connect`` call can
     be supplied via *websocket_kwargs*; this lets tests tweak
     ``close_timeout`` (and other knobs) without modifying global defaults.
+
+    ``use_ws_control=True`` sends order mutations over the ``/control`` WebSocket, which is
+    deprecated, replaced by ``/stream``: pass ``use_ws_stream=True`` instead, which sends the
+    same requests over ``/stream``.
     """
 
     def __init__(
@@ -239,7 +254,11 @@ class OrderBookClient(AuthenticatedClient):
 
     @property
     def uses_ws_control(self) -> bool:
-        """Whether create, replace, amend and cancel go over the ``/control`` WebSocket."""
+        """Whether create, replace, amend and cancel go over the ``/control`` WebSocket.
+
+        Or over ``/stream`` with ``use_ws_stream=True``; ``/control`` is deprecated, replaced by
+        ``/stream``.
+        """
         return self._use_ws_control
 
     @cached_property
@@ -250,10 +269,12 @@ class OrderBookClient(AuthenticatedClient):
         return AssetRegistryClient.from_client(self)
 
     async def create_market(self, asset_id: AssetIdentifier | str) -> dict[str, Any]:
-        """Create a market for ``asset_id``.
+        """Create a market for ``asset_id``, as the authenticated user.
 
         The endpoint is idempotent -- calling it for an already-existing
-        market simply returns the current configuration.
+        market simply returns the current configuration. Starting a market
+        needs the user to hold a balance of the asset, and costs fifty
+        ordinary requests of the user's rate budget.
 
         Args:
             asset_id: Asset to create the market for. Strings are coerced
@@ -266,7 +287,9 @@ class OrderBookClient(AuthenticatedClient):
             asset_id = AssetIdentifier(asset_id)
         message_dict = {"asset_id": asset_id.model_dump()}
         self.logger.debug(f"Creating Market for Asset {asset_id}")
-        return await self._post("/market/create", json_data=message_dict, requires_auth=False)
+        return await self._post(
+            "/market/create", json_data=message_dict, request_timeout=MARKET_CREATE_TIMEOUT
+        )
 
     async def get_market(self, asset_id: AssetIdentifier) -> Market:
         """Fetch a market description with simple per-asset caching.
@@ -292,6 +315,18 @@ class OrderBookClient(AuthenticatedClient):
         market = parse_market(response)
         self._market_cache[key] = market
         return market
+
+    async def get_market_details(self, asset_id: AssetIdentifier) -> MarketResponse:
+        """Fetch a market's full description, including its fee schedule, from the OMS.
+
+        Unlike :meth:`get_market`, which caches the decimals used to scale orders, this
+        reads the OMS every time, so it sees values that change, such as the fee tiers.
+
+        Args:
+            asset_id: Asset whose market to fetch.
+        """
+        response = await self._get(f"/market/{asset_id}", requires_auth=False)
+        return MarketResponse.model_validate(response)
 
     async def get_markets(
         self,
@@ -821,17 +856,53 @@ class OrderBookClient(AuthenticatedClient):
         )
         return BatchCancelResponse.model_validate(response)
 
-    async def cancel_all_orders(self, user: "UserLike | None" = None) -> CancelAllOrdersResponse:
-        """Cancel every open order of the user in every market, answering before they land."""
-        response = await self._delete("/orders/cancel-all", user=user)
+    async def cancel_all_orders(
+        self, user: "UserLike | None" = None, *, sub_account: int | None = None
+    ) -> CancelAllOrdersResponse:
+        """Cancel every open order of the user in every market, answering before they land.
+
+        With ``sub_account``, only that sub-account's orders: the others stay open. The OMS
+        refuses 0, the Funding account, and a sub-account the user does not have, and
+        cancels nothing.
+        """
+        response = await self._delete(
+            "/orders/cancel-all", params=page_params(None, None, sub_account=sub_account), user=user
+        )
         return CancelAllOrdersResponse.model_validate(response)
 
     async def cancel_all_orders_for_asset(
-        self, asset_id: AssetIdentifier, user: "UserLike | None" = None
+        self,
+        asset_id: AssetIdentifier,
+        user: "UserLike | None" = None,
+        *,
+        sub_account: int | None = None,
     ) -> CancelAllOrdersResponse:
-        """Cancel every open order of the user in one market, answering before they land."""
-        response = await self._delete(f"/orders/cancel-all/{asset_id}", user=user)
+        """Cancel every open order of the user in one market, answering before they land.
+
+        ``sub_account`` limits it as in :meth:`cancel_all_orders`.
+        """
+        response = await self._delete(
+            f"/orders/cancel-all/{asset_id}",
+            params=page_params(None, None, sub_account=sub_account),
+            user=user,
+        )
         return CancelAllOrdersResponse.model_validate(response)
+
+    async def cancel_all_after(
+        self, sub_account: int, timeout_ms: int, user: "UserLike | None" = None
+    ) -> CancelAllAfterResponse:
+        """Arm, re-arm or (``timeout_ms=0``) disarm a sub-account's cancel-all countdown.
+
+        Unless armed again within ``timeout_ms`` (5,000 to 600,000), the OMS cancels every
+        open order of the sub-account. The countdown does not survive an OMS restart; a
+        stopping OMS cancels the orders of every sub-account with one armed.
+        """
+        response = await self._post(
+            "/orders/cancel-all/after",
+            json_data={"sub_account": sub_account, "timeout_ms": timeout_ms},
+            user=user,
+        )
+        return CancelAllAfterResponse.model_validate(response)
 
     async def cancel_orders_via_control(
         self,
@@ -1804,6 +1875,18 @@ class OrderBookClient(AuthenticatedClient):
         except NotFoundError:
             return {}
 
+    async def get_user_fee_tiers(self, user: UserType | None = None) -> UserTradingFeeTiers:
+        """The trading fee tiers the orderbook charges the user's margin orders (async).
+
+        ``GET /fees/user/{user_id}``: per market with an active orderbook, margin trading and
+        trading fee tiers, the maker and taker tier with their rates, and the qualifying
+        volumes (USD notional at 6 decimals) that select them.
+        """
+        public_key = self._validate_user_public_key(user=user)
+        endpoint = f"/fees/user/{public_key}"
+        self.logger.debug(f"Getting trading fee tiers for user {public_key}")
+        return UserTradingFeeTiers.model_validate(await self._get(endpoint, user=user))
+
     async def get_multisig_config(self, user: UserType | None = None) -> dict[str, Any]:
         """
         Get the user's multisig config from OMS.
@@ -1834,12 +1917,13 @@ class OrderBookClient(AuthenticatedClient):
 
         The resolved ``user`` authorizes the config mutation, which requires
         the permission level requested for the new signer: high unless
-        ``max_multisig_permission_level`` says otherwise. ``max_multisig_permission_level`` caps
-        the signer at ``"low"`` (orders, position clears, sub-account
+        ``max_multisig_permission_level`` is ``"low"`` or ``"medium"``.
+        ``max_multisig_permission_level`` caps the signer at ``"read_only"``
+        (logging in to read the account), ``"low"`` (orders, position clears, sub-account
         transfers), ``"medium"`` (also settlements) or ``"high"``; the clearing
         engine rejects any action above the cap that carries the signer's
-        signature. A capped ``user`` can only add signers capped at or below
-        its own level, and only signers not already on the account. When
+        signature. A capped ``user`` can only add signers capped from ``"low"``
+        up to its own level, and only signers not already on the account. When
         omitted the field is left out of the signed request and the signer is
         uncapped.
 
@@ -1911,6 +1995,10 @@ class OrderBookClient(AuthenticatedClient):
 
         Yields:
             :class:`OrderEvent` records as they arrive on the WebSocket.
+
+        Deprecated endpoint: ``/orders`` is deprecated, replaced by the ``/stream`` channel
+        ``orders``: use ``use_ws_stream=True`` with :meth:`subscribe_stream` and
+        :meth:`stream_events`.
         """
         async for event in self._stream_ws("/orders", parse_order_event, user=user):
             yield event
@@ -1918,7 +2006,12 @@ class OrderBookClient(AuthenticatedClient):
     async def stream_user_positions(
         self, user: UserType | None = None
     ) -> AsyncIterator[PositionUpdate]:
-        """Stream complete position snapshots for the authenticated user."""
+        """Stream complete position snapshots for the authenticated user.
+
+        Deprecated endpoint: ``/positions/ws/{user_id}`` is deprecated, replaced by the ``/stream`` channel
+        ``positions``: use ``use_ws_stream=True`` with :meth:`subscribe_stream` and
+        :meth:`stream_events`.
+        """
         user_id = self._validate_user_public_key(user=user)
         path = f"/positions/ws/{user_id}"
         async for update in self._stream_ws(path, parse_position_update, user=user):
@@ -1934,6 +2027,10 @@ class OrderBookClient(AuthenticatedClient):
             user: Optional User or public key. If not provided, the default user is used.
         Yields:
             :class:`tplus.model.trades.UserTrade` objects with detailed order-side information.
+
+        Deprecated endpoint: ``/trades/user/events/{user_id}`` is deprecated, replaced by the ``/stream`` channel
+        ``user-trades``: use ``use_ws_stream=True`` with :meth:`subscribe_stream` and
+        :meth:`stream_events`.
         """
         user_id = self._validate_user_public_key(user=user)
         path = f"/trades/user/events/{user_id}"
@@ -1950,6 +2047,10 @@ class OrderBookClient(AuthenticatedClient):
             user: Optional User or public key. If not provided, the default user is used.
         Yields:
             :class:`tplus.model.trades.UserTrade` instances containing only finalized trades.
+
+        Deprecated endpoint: ``/trades/user/{user_id}`` is deprecated, replaced by the ``/stream`` channel
+        ``user-finalized-trades``: use ``use_ws_stream=True`` with :meth:`subscribe_stream` and
+        :meth:`stream_events`.
         """
         user_id = self._validate_user_public_key(user=user)
         path = f"/trades/user/{user_id}"
@@ -1960,6 +2061,10 @@ class OrderBookClient(AuthenticatedClient):
         """
         [DEPRECATED] Use stream_user_trade_events or stream_user_finalized_trades instead.
         This method streams finalized trades for a specific user.
+
+        Deprecated endpoint: ``/trades/user/{user_id}`` is deprecated, replaced by the ``/stream`` channel
+        ``user-finalized-trades``: use ``use_ws_stream=True`` with :meth:`subscribe_stream` and
+        :meth:`stream_events`.
         """
         async for trade in self.stream_user_finalized_trades(user=user):
             yield trade
@@ -1976,6 +2081,12 @@ class OrderBookClient(AuthenticatedClient):
         on arrival during a failover, a freeze or a reconciliation) gets no event: past the
         10 s approval window, no approval and no on-chain execution means it did not settle.
         Messages are one-shot broadcasts: subscribe before quoting.
+
+        Deprecated endpoint: ``/sync/pending-fills`` is deprecated, replaced by the ``/stream`` channel
+        ``pending-fills``: use ``use_ws_stream=True`` with :meth:`subscribe_stream` and
+        :meth:`stream_events`.
+        There both event kinds carry ``channel: "pending-fills"``: one with ``reason`` is a
+        failure.
         """
         async for event in self._stream_ws("/sync/pending-fills", parse_sync_fill_event, user=user):
             yield event
@@ -1998,15 +2109,19 @@ class OrderBookClient(AuthenticatedClient):
     ) -> AsyncIterator[UserActivityEvent]:
         """Stream typed user-activity events on `/account/events/{user_id}`.
 
-        Each event is a `DepositLanded`, `WithdrawalCompleted`, `WithdrawalExpired`,
-        `SettlementCompleted`, `PositionCleared`, `SubAccountAssetTransferred`,
-        `MarginCallUpdated`, or `InterestEpochOccurred` model carrying the context
-        the FE needs to render notifications without diffing balance state.
+        Each event is one of the `UserActivityEvent` models (`DepositLanded`,
+        `WithdrawalRequested`, `WithdrawalApproved`, `WithdrawalCompleted`,
+        `SubAccountAssetTransferred`, `MultisigConfigChanged` and the others), carrying the
+        context the FE needs to render notifications without diffing balance state.
         Liquidation fills surface as
         `is_liquidation=True` on the user-trades stream rather than here.
 
         Args:
             user: Optional User or public key. If not provided, the default user is used.
+
+        Deprecated endpoint: ``/account/events/{user_id}`` is deprecated, replaced by the ``/stream`` channel
+        ``user-events``: use ``use_ws_stream=True`` with :meth:`subscribe_stream` and
+        :meth:`stream_events`.
         """
         user_id = self._validate_user_public_key(user=user)
         path = f"/account/events/{user_id}"
@@ -2225,6 +2340,9 @@ class OrderBookClient(AuthenticatedClient):
         pending_transfers: list[dict[str, Any]] | None = None,
         trade_type: str = "margin",
         user: UserType | None = None,
+        *,
+        post_only: bool = False,
+        immediate_or_cancel: bool = False,
     ) -> TradeSimulationResult:
         """Simulate a trade and return projected margin state without executing it.
 
@@ -2241,10 +2359,19 @@ class OrderBookClient(AuthenticatedClient):
                 "asset": <canonical asset>, "amount": <decimal string>}``.
             trade_type: ``"margin"`` (default) or ``"spot"``.
             user: Optional User or public key. Falls back to the default user.
+            post_only: Check the trade as a post-only order. Whether its price would cross
+                the book is not checked.
+            immediate_or_cancel: Check the trade as an order that cannot rest: an
+                immediate-or-cancel or fill-or-kill order, or a market order simulated at
+                its expected price. The minimum order value does not apply to it. Not
+                allowed together with ``post_only``.
 
         Returns:
             TradeSimulationResult with projected equity, available margin,
-            leverage, and per-position details.
+            leverage, and per-position details. ``trade_accepted`` tells whether order
+            create would accept the same order on its risk checks; when it would not,
+            ``rejection_reason`` is the error code order create would return. Neither
+            flag changes a projected field.
         """
         if trade_type not in ("margin", "spot"):
             raise ValueError('trade_type must be "margin" or "spot"')
@@ -2258,6 +2385,8 @@ class OrderBookClient(AuthenticatedClient):
                 "size": str(size),
                 "limit_price": str(limit_price),
                 "trade_type": trade_type,
+                "post_only": post_only,
+                "immediate_or_cancel": immediate_or_cancel,
             },
             "pending_transfers": pending_transfers or [],
         }
@@ -2379,15 +2508,12 @@ class OrderBookClient(AuthenticatedClient):
     ) -> dict[str, Any]:
         """Clear a margin position via the OMS.
 
-        Spot of ``asset`` is first squashed into the position's base
-        liabilities (any asset, not only USD; a partial squash is accepted),
-        but only while the quote leg is exactly zero: a short with a quote leg
-        is closed by trading.
-        Once the base leg is flat, spot USD repays a quote loss and a quote
-        profit is moved to spot USD. A long moves only a quote profit to spot
-        USD and keeps its base. Any other open position is rejected with
-        ``No settled PnL while the long is open`` or ``No settled PnL while
-        the short is open``.
+        Flat positions settle against spot USD. If base credits or liabilities
+        are worth less than $20 at the oracle price, a long first moves its
+        base credits to spot and a short repays as much as possible from
+        spot. Both then settle against spot USD. Unpaid base liabilities remain.
+        Other longs can only move net quote credits to spot USD. Other shorts
+        can use spot to repay base liabilities only if both quote amounts are zero.
         """
         user = self._resolve_user(user=user)
         payload = self._build_clear_position_request(account, asset, nonce=nonce, user=user)

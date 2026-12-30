@@ -38,6 +38,7 @@ def _position(sub_account_index: int, name: str, side: str = "long") -> dict[str
         "sub_account_index": sub_account_index,
         "name": name,
         "side": side,
+        "kind": "margin",
         "size": "1.5",
         "entry_price": "100",
         "mark_price": "101",
@@ -408,3 +409,24 @@ async def test_user_trades_rejects_invalid_limit_before_request(limit, error, as
             await client.get_user_trades_for_asset(asset, limit=limit)
 
     get.assert_not_awaited()
+
+
+@pytest.mark.anyio
+async def test_get_market_details_reads_the_oms_each_time():
+    market = {
+        "asset_id": "1",
+        "book_price_decimals": 2,
+        "book_quantity_decimals": 4,
+        "fee_schedule": {"global": [], "per_asset": []},
+    }
+    client, captured = _client_returning(market)
+    first = await client.get_market_details(AssetIdentifier("1"))
+    assert first.fee_schedule.global_ == []
+
+    market["fee_schedule"] = {
+        "global": [{"min_rolling_volume_usd": 0, "taker_fee_rate": 100, "maker_fee_rate": 50}],
+        "per_asset": [],
+    }
+    second = await client.get_market_details(AssetIdentifier("1"))
+    assert second.fee_schedule.global_[0].taker_fee_rate == 100
+    assert len(captured) == 2

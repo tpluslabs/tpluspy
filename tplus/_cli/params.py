@@ -14,6 +14,7 @@ from tplus._cli._context import (
     tplus_account_option,
 )
 from tplus.cli_tools import (
+    chain_id_option,
     describe_schedule_event,
     ignore_ssl_option,
     no_pager_option,
@@ -171,7 +172,7 @@ if _EVM_AVAILABLE:
     @clearing_url_option()
     @ignore_ssl_option()
     @account_option()
-    @click.option("--chain-id", "chain_id", type=int, required=True, help="EVM chain id.")
+    @chain_id_option(evm=True)
     @click.option("--withdrawal-secs", "withdrawal_secs", type=int, required=True)
     @click.option("--settlement-secs", "settlement_secs", type=int, required=True)
     @pass_cli_context

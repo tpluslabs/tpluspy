@@ -3,6 +3,7 @@ from collections.abc import Sequence
 from tplus.client.auth import AuthenticatedClient
 from tplus.model.asset_identifier import AssetAddress
 from tplus.model.chain_address import ChainAddress
+from tplus.model.protocol_values import ProtocolValuesFrame
 from tplus.model.representation_rate import RepresentationRatesResponse
 from tplus.model.vault import RebalancingBacking, RebalancingFeeQuote
 
@@ -75,6 +76,16 @@ class AssetRegistryClient(AuthenticatedClient):
                 f"Expected list response for rebalancing backing, got: {type(response)}"
             )
         return [RebalancingBacking.model_validate(entry) for entry in response]
+
+    async def get_protocol_values(self) -> ProtocolValuesFrame:
+        """
+        Get a snapshot of the protocol's per-asset totals, per-token admission and rebalancing
+        inputs and reward settings (`GET /protocol/values`): the baseline the `protocol-values`
+        `/stream` channel then changes. A 503 means OMS holds no unexpired observation, and
+        raises.
+        """
+        response = await self._get("protocol/values", requires_auth=False)
+        return ProtocolValuesFrame.model_validate(response)
 
     async def get_rebalancing_fee_quote(
         self, token: str | AssetAddress, amount: int

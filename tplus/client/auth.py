@@ -32,6 +32,7 @@ class Auth:
         self.lock = asyncio.Lock()
         self.token = token
         self.expiry_ns = 0
+        self.login_key: str | None = None
         self._cache_dir = cache_dir
 
     def is_expired(self) -> bool:
@@ -39,6 +40,9 @@ class Auth:
             return False
 
         return True
+
+    def is_current_for(self, login_key: str) -> bool:
+        return not self.is_expired() and self.login_key in (None, login_key)
 
     @property
     def cache_dir(self) -> Path | None:
@@ -83,6 +87,8 @@ class AuthenticatedClient(BaseClient):
     """
     A BaseClient that adds token-based authentication.
     """
+
+    _login_service: str = "oms"
 
     def __init__(
         self,
@@ -160,6 +166,13 @@ class AuthenticatedClient(BaseClient):
         if not self._auth_path_prefix:
             return self._settings.base_url
         return f"{self._settings.base_url.rstrip('/')}{self._auth_path_prefix}"
+
+    def _auth_cache_key(self, user: User) -> str:
+        signers = (
+            user.signer_public_key,
+            *(cosigner.public_key for cosigner in self._auth_additional_signers),
+        )
+        return f"{self._auth_cache_scope()}#{','.join(signers)}"
 
     def set_auth_additional_signers(self, signers: "Sequence[UserLike] | None") -> None:
         """Cosigners included on every `/auth` handshake (master + these keys).
@@ -316,17 +329,19 @@ class AuthenticatedClient(BaseClient):
         }
 
     async def _ensure_auth(self, user: "User | None" = None) -> None:
-        if not self._auth.is_expired():
+        user = self._resolve_user(user=user)
+        login_key = self._auth_cache_key(user)
+        if self._auth.is_current_for(login_key):
             return
 
         async with self._auth.lock:
-            if not self._auth.is_expired():
+            if self._auth.is_current_for(login_key):
                 return
 
-            if password := token_cache.resolve_cache_password():
-                pubkey = self._resolve_user(user=user).public_key
-                if self._auth.load_cached(pubkey, self._auth_cache_scope(), password):
-                    return
+            password = token_cache.resolve_cache_password()
+            if password and self._auth.load_cached(user.public_key, login_key, password):
+                self._auth.login_key = login_key
+                return
 
             await self._authenticate(user=user)
 
@@ -354,8 +369,9 @@ class AuthenticatedClient(BaseClient):
 
         # NOTE: nonce_value **must** be a `str` here.
         nonce_value = f"{nonce_data['value']}" if isinstance(nonce_data, dict) else f"{nonce_data}"
+        message = f"{self._login_service}.login.v1:{nonce_value}"
 
-        signature_array, additional_signers = user.signing_parts(nonce_value)
+        signature_array, additional_signers = user.signing_parts(message)
         nonce_value_len = len(nonce_value)
 
         self.logger.debug(f"AUTH DEBUG: nonce={nonce_value} (len={nonce_value_len})")
@@ -367,7 +383,7 @@ class AuthenticatedClient(BaseClient):
             additional_signers = [
                 AdditionalSigner(
                     signer=SignerKey.ed25519(cosigner.public_key_vec),
-                    signature=list(cosigner.sign(nonce_value)),
+                    signature=list(cosigner.sign(message)),
                 )
                 for cosigner in self._auth_additional_signers
             ]
@@ -401,9 +417,10 @@ class AuthenticatedClient(BaseClient):
 
         self._auth.token = token
         self._auth.expiry_ns = expiry_ns
+        self._auth.login_key = self._auth_cache_key(user)
 
         if password := token_cache.resolve_cache_password():
-            self._auth.save_cached(user.public_key, self._auth_cache_scope(), password)
+            self._auth.save_cached(user.public_key, self._auth_cache_key(user), password)
 
     async def _refresh_rejected_token(
         self, rejected_token: str | None, user: "User | None" = None

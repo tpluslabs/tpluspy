@@ -20,7 +20,8 @@ async def main():
 
 The async-context-manager form ensures HTTP and WebSocket connections are
 closed cleanly. Pass `use_ws_control=True` to route create / replace / cancel
-calls over a persistent `/control` WebSocket instead of HTTP.
+calls over a persistent `/control` WebSocket instead of HTTP. `/control` is deprecated,
+replaced by `/stream`: prefer `use_ws_stream=True`.
 
 Pass `use_ws_stream=True` instead to use the `/stream` WebSocket: one socket for the
 same control requests and for the event channels you subscribe to.
@@ -207,9 +208,24 @@ User-scoped state comes from the OMS `OrderBookClient`; public market data
 from tplus.client import MarketDataClient
 
 md = MarketDataClient("http://127.0.0.1:8011", default_user=user)   # market-data-service URL
+# Payment totals use the MDS session. Gross amounts may be unavailable.
+payments = await md.get_user_payment_totals(asset_id=asset, sub_account=1)
+if payments.has_next_page:
+    older = await md.get_user_payment_totals(
+        asset_id=asset, sub_account=1, cursor=payments.next_cursor
+    )
 snapshot = await md.get_orderbook_snapshot(asset, limit=50)
 klines = await md.get_klines(asset, limit=200)
 ticker = await md.get_ticker(asset)
+# The displayed index may be stale. Check each observation's price_state.
+prices = await md.get_price_history(asset, interval="1h", limit=100)
+if prices.has_next_page:
+    older_prices = await md.get_price_history(
+        asset, interval="1h", end_timestamp_ns=prices.next_end_timestamp_ns
+    )
+history = await md.get_open_interest_history(asset, limit=100)
+if history.has_next_page:
+    older = await md.get_open_interest_history(asset, end_timestamp_ns=history.next_end_timestamp_ns)
 
 trades = await md.get_user_trades_for_asset(asset, user=user)   # per-user trades: authed against MDS
 orders, _ = await client.get_user_orders()
@@ -220,8 +236,14 @@ solvency = await client.get_user_solvency()
 ```
 
 For a local orderbook built from `stream_depth`, start buffering the stream before taking the
-full snapshot with `await md.get_orderbook_snapshot(asset, limit=-1)`. A later diff can expose a
-price outside the first 50 levels. See the [depth synchronization guide](https://docs.tplus.cx/guides/market-data-client#raw-depth-sync).
+full snapshot with `await md.get_orderbook_snapshot(asset, limit=-1)`. A limited snapshot cannot seed
+it: a later diff can expose a price outside its levels. See the [depth synchronization guide](https://docs.tplus.cx/guides/market-data-client#raw-depth-sync).
+
+`md.stream_depth_from_snapshot(asset)` needs neither the buffer nor the REST book snapshot: it yields
+the book as an `OrderBook` first, then each `OrderBookDiff`, and a replaced book as a new
+`OrderBook`. It accepts book snapshot frames up to 16 MiB; a `max_size` in the client's
+`websocket_kwargs` replaces that limit. A stream whose first frame is a diff, as a service that
+does not start it from the book snapshot sends, raises `MissingBookSnapshotError`.
 
 `await md.get_user_trades()` returns the latest user-history rows using the MDS default page size.
 Use the existing optional `limit`, `page`, and filters for other reads:
@@ -246,7 +268,11 @@ empty results rather than raising.
 ## Streaming
 
 Order and user-trade streams are on `OrderBookClient`; market-data streams
-(depth, klines, public trades) are on `MarketDataClient`:
+(depth, klines, public trades) are on `MarketDataClient`. The OMS streams below
+(`/orders`, `/positions/ws/{user_id}`, `/trades/user/events/{user_id}`) are
+deprecated, replaced by the `/stream` channels `orders`, `positions` and
+`user-trades`: subscribe to them with `use_ws_stream=True`, `subscribe_stream` and
+`stream_events` (see above).
 
 ```{code-block} python
 async for event in client.stream_orders():

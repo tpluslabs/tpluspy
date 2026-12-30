@@ -23,5 +23,13 @@ class OpenInterest(BaseModel):
         return max(sides)
 
 
+class OpenInterestHistoryPage(BaseModel):
+    """Last observation in each reported minute, newest first."""
+
+    items: list[OpenInterest]
+    has_next_page: bool
+    next_end_timestamp_ns: int | None
+
+
 def parse_open_interest(data: list[dict]) -> list[OpenInterest]:
     return [OpenInterest.model_validate(row) for row in data]

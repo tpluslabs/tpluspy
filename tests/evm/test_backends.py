@@ -80,6 +80,10 @@ def test_pending_timestamp_is_positive(web3_backend):
     assert web3_backend.pending_timestamp > 0
 
 
+def test_latest_timestamp_is_not_after_pending(web3_backend):
+    assert 0 < web3_backend.latest_timestamp <= web3_backend.pending_timestamp
+
+
 def test_resolve_backend_prefers_explicit(web3_backend):
     assert resolve_backend(web3_backend) is web3_backend
     assert resolve_backend() is web3_backend  # falls back to the active one

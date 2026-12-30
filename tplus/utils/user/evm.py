@@ -130,6 +130,10 @@ class EvmDelegatedUser(DelegatedUser):
 
         return recover_signer_key(sign_master_key_message(self._account))
 
+    @property
+    def signer_public_key(self) -> str:
+        return self.signer_key.hex()
+
     def sign(self, payload: str):
         raise ValueError(
             "Wallet-backed users cannot produce master signatures; use signing_parts() "

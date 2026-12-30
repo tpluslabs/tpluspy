@@ -13,6 +13,7 @@ from tplus._cli._context import (
 )
 from tplus.cli_tools import (
     chain_address_record,
+    chain_id_option,
     credential_manager_address_option,
     echo_with_pager,
     ignore_ssl_option,
@@ -376,11 +377,8 @@ if _EVM_AVAILABLE:
     @tplus_account_option()
     @account_option()
     @click.argument("vault_address")
-    @click.option(
-        "--chain-id",
-        "chain_id",
-        type=int,
-        help="Chain ID (EVM) if VAULT_ADDRESS doesn't include @chain.",
+    @chain_id_option(
+        evm=True, required=False, help="Chain ID (EVM) if VAULT_ADDRESS doesn't include @chain."
     )
     @click.option(
         "--block-time-ms",

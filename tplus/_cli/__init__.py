@@ -36,6 +36,7 @@ _CORE_COMMANDS = {
 _EVM_COMMANDS = {
     "deposit": "tplus._cli.deposit:deposit",
     "settle": "tplus._cli.settle:settle",
+    "verify-deposit-address": "tplus._cli.deposit:verify_deposit_address",
 }
 
 _HIDDEN_ALIASES = {

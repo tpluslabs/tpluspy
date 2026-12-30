@@ -109,6 +109,7 @@ def _list(
                 "isolated_only": market.isolated_only,
                 "tick_size": market.tick_size,
                 "min_order_size": market.min_order_size,
+                "min_order_value": market.min_order_value,
                 "fee_tiers": (
                     f"{len(fee_schedule.global_)} global / {len(fee_schedule.per_asset)} per-asset"
                     if fee_schedule
@@ -174,7 +175,7 @@ def _symbol_map(cli_ctx: CLIContext, output_format: str, no_pager: bool):
 @click.option(
     "--limit",
     type=int,
-    default=50,
+    default=-1,
     show_default=True,
     help="Levels per side; -1 for the full book.",
 )

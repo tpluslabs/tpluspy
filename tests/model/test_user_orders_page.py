@@ -1,3 +1,5 @@
+from decimal import Decimal
+
 from tplus.model.order import parse_user_orders_page
 
 
@@ -106,3 +108,11 @@ def test_parse_user_orders_page_keeps_the_parent_order_id():
     assert page[0].parent_tplus_order_id is None
     assert page[1].parent_tplus_order_id == "0xa1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
     assert page[2].parent_tplus_order_id is None
+
+
+def test_parse_user_orders_page_keeps_the_average_fill_price():
+    priced = {**_historical_order(), "finalized_avg_fill_price": "43814.3"}
+    page = parse_user_orders_page({"orders": [priced, _historical_order()]})
+
+    assert page[0].finalized_avg_fill_price == Decimal("43814.3")
+    assert page[1].finalized_avg_fill_price is None

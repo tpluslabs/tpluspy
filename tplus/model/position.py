@@ -8,6 +8,8 @@ from tplus.model.pagination import PageMeta
 from tplus.model.user_margin import NettingAllocationInfo
 
 PositionSide = Literal["long", "short", "closed"]
+# "spot" rows are spot balances.
+PositionKind = Literal["margin", "spot"]
 
 
 class PositionResponse(BaseModel):
@@ -15,6 +17,7 @@ class PositionResponse(BaseModel):
     sub_account_index: int
     name: str
     side: PositionSide
+    kind: PositionKind
     size: Decimal
     entry_price: Decimal | None = None
     mark_price: Decimal | None = None

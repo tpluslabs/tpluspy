@@ -2,14 +2,15 @@ from typing import TYPE_CHECKING, Any
 
 from tplus.evm.backends import resolve_backend
 from tplus.managers.base import BaseManager
-from tplus.utils.user import is_evm_account, to_user
+from tplus.utils.user import is_evm_account, to_user, to_user_public_key
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
 
     from tplus.client.base import BaseClient
     from tplus.evm.backends.base import AccountLike, EVMBackend
-    from tplus.types import UserLike
+    from tplus.model.types import UserPublicKey
+    from tplus.types import UserLike, UserType
     from tplus.utils.user import EvmAccount, User
 
 
@@ -101,3 +102,10 @@ class ChainSigningManager(ChainConnectedManager):
             client.set_default_user(self.default_user)
 
         return self.default_user
+
+    async def resolve_user_public_key(self, user: "UserType | None" = None) -> "UserPublicKey":
+        """``user``'s public key, or the resolved default user's when ``user`` is ``None``."""
+        if user is not None:
+            return to_user_public_key(user)
+
+        return (await self.resolve_default_user()).public_key

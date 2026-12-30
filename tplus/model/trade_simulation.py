@@ -31,6 +31,9 @@ class TradeSimulationResult(BaseModel):
     margin_impact: Decimal
     above_im_requirement: bool
     trade_accepted: bool
+    # The error code order create would return for the same order. Set only when
+    # `trade_accepted` is false.
+    rejection_reason: str | None = None
     liquidation_price: Decimal | None = None
     positions: list[SimulatedPositionMarginInfo]
 
@@ -68,6 +71,7 @@ def parse_trade_simulation_result(data: dict) -> TradeSimulationResult:
         margin_impact=Decimal(data["margin_impact"]),
         above_im_requirement=data["above_im_requirement"],
         trade_accepted=data["trade_accepted"],
+        rejection_reason=data.get("rejection_reason"),
         liquidation_price=liquidation_price,
         positions=positions,
     )

@@ -1042,6 +1042,9 @@ class DepositVault(TPlusContract):
     def get_withdrawal_quorum(self) -> int:
         return self.contract.withdrawalQuorum()
 
+    def can_deposit(self, depositor: AddressType) -> bool:
+        return self.contract.canDeposit(depositor)
+
     def deposit(
         self,
         user: UserPublicKey,
@@ -1204,6 +1207,24 @@ def _decode_erc20_error(err: Any) -> str | None:
         return "TransferFailed()"
 
     return None
+
+
+class DepositForwarderFactory(TPlusContract):
+    """
+    Derives each user's deposit forwarder addresses and deposits what they receive into its vault.
+    """
+
+    NAME = "DepositForwarderFactory"
+
+    def get_vault(self) -> AddressType:
+        return self.backend.convert_address(self.contract.vault())
+
+    def get_deposit_address(self, user: UserPublicKey, index: int) -> AddressType:
+        return self.backend.convert_address(self.contract.addressOf(user, index))
+
+    def beta_gate_admits(self, user: UserPublicKey) -> bool:
+        """Whether the beta gate lets ``user``'s deposits be swept."""
+        return not self.contract.betaGateEnabled() or self.contract.betaAllowed(user)
 
 
 class ERC1967ProxyFactory(TPlusContract):

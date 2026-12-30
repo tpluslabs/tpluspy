@@ -52,7 +52,7 @@ class SyncQuoteOrderDetails(BaseModel):
     quantity: int
     time_in_force: SyncTimeInForce = SyncGTC()
     executor_address: str = "0x0000000000000000000000000000000000000000"
-    """Lowercase ``0x`` hex: the form the Rust ``Address`` serializes to, hence the signed one."""
+    """Deprecated and unused, any executor registered for the settler can settle."""
 
     @model_validator(mode="before")
     @classmethod

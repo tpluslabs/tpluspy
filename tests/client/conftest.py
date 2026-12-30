@@ -1,5 +1,6 @@
 import asyncio
 import json
+import os
 from typing import Any
 
 import httpx
@@ -7,11 +8,13 @@ import pytest
 
 from tplus.client import BlockchainClient
 from tplus.client.clearingengine import ClearingEngineClient
+from tplus.client.clearingengine.base import BaseClearingEngineClient
 from tplus.client.orderbook import OrderBookClient
-from tplus.model.asset_identifier import AssetIdentifier
+from tplus.client.orderbook_operator import OrderbookOperatorClient
 from tplus.model.market import MarketResponse
 from tplus.types import UserLike
 from tplus.utils.user import User, to_user
+from tplus.utils.user.manager import PASSWORD_ENV_VAR
 
 ORDER_BOOK_URL = "http://test"
 AUTH_TOKEN = "tok"
@@ -50,6 +53,11 @@ class ControlWS:
 
 
 @pytest.fixture
+def token_cache_password(mocker):
+    return mocker.patch.dict(os.environ, {PASSWORD_ENV_VAR: "example-password"})
+
+
+@pytest.fixture
 def blockchain_client(mocker):
     """A BlockchainClient with its HTTP ``_post`` mocked out."""
     client = BlockchainClient(base_url="http://127.0.0.1:8080")
@@ -63,6 +71,21 @@ def clearing_engine_client(mocker):
     client = ClearingEngineClient(base_url="http://127.0.0.1:3032")
     mocker.patch.object(client, "_post", new=mocker.AsyncMock(return_value={}))
     return client
+
+
+@pytest.fixture
+def mock_ce_get(mocker):
+    """Every clearing engine client's ``_get``, shared across its sub-clients."""
+    return mocker.patch.object(BaseClearingEngineClient, "_get", new=mocker.AsyncMock())
+
+
+@pytest.fixture
+def mock_book_settings_get(mocker):
+    return mocker.patch.object(
+        OrderbookOperatorClient,
+        "_get",
+        new=mocker.AsyncMock(return_value={"taker_speed_bump_ns": 0}),
+    )
 
 
 @pytest.fixture
@@ -87,11 +110,6 @@ async def control_ws_client(mocker, control_ws, control_user, anyio_backend):
     mocker.patch.object(client, "_open_ws", new=mocker.AsyncMock(return_value=connection))
     yield client
     await client.close()
-
-
-@pytest.fixture(scope="session")
-def asset_id() -> AssetIdentifier:
-    return AssetIdentifier("200")
 
 
 class MockOms:
@@ -200,10 +218,10 @@ def build_oms_client():
 
 
 @pytest.fixture(scope="session")
-def build_order_client(asset_id, build_oms_client):
+def build_order_client(market_asset, build_oms_client):
     def build(price_decimals: int, quantity_decimals: int) -> tuple[OrderBookClient, MockOms]:
         market = MarketResponse(
-            asset_id=asset_id,
+            asset_id=market_asset,
             book_price_decimals=price_decimals,
             book_quantity_decimals=quantity_decimals,
         )

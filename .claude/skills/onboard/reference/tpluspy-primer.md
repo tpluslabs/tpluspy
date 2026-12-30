@@ -114,7 +114,7 @@ CLI gaps: no `positions` command, no trade-simulation command, and no account mu
 | Account multisig config | `await oms.get_multisig_config()` |
 | Add `low`-capped bot signer | `await oms.add_multisig_signer(bot_signer, weight=1, max_multisig_permission_level="low")` |
 | Funding account transfer (`0 -> 1`) | `await oms.request_transfer(source_index=0, target_index=1, transfer_asset=AssetIdentifier(token), transfer_amount=Decimal("10"))` |
-| Non-mutating trade simulation | `await oms.init_trade_simulation(sub_account=1, asset_id=asset, is_buy=True, size="0.01", limit_price="...", trade_type="margin")` |
+| Non-mutating trade simulation | `await oms.init_trade_simulation(sub_account=1, asset_id=asset, is_buy=True, size="...", limit_price="...", trade_type="margin")` |
 | Place margin post-only limit order | `await oms.create_limit_order(asset_id=asset, side="Buy", price=Decimal("..."), quantity=Decimal("..."), time_in_force=GTC(post_only=True), target=TradeTarget.margin_account_margin_trade(), order_id=generate_order_id())` |
 | Cancel / replace / amend | `await oms.cancel_order(order_id, asset)` / `await oms.replace_order(...)` / `await oms.amend_order(...)` |
 | Stream order / fill events | `oms.stream_orders()` / `oms.stream_user_trade_events()` (`Confirmed` → `Finalized` / `Rollbacked`) |
@@ -153,6 +153,7 @@ result = await oms.request_transfer(
 
 ```python
 import time
+from decimal import ROUND_CEILING, Decimal
 import httpx
 from tplus.model.asset_identifier import AssetIdentifier
 
@@ -173,15 +174,20 @@ margin = await oms.get_user_margin_info(sub_account=1, include_positions=True)
 acct1 = margin.accounts[1]
 assert acct1.above_im_requirement and not acct1.margin_calls
 
+# The simulation runs order create's checks: size a multiple of the quantity step
+# (`min_order_size`), and size * price at least `min_order_value`.
+best_bid = Decimal(str(depth.bids[0][0]))
+step = Decimal(market.min_order_size)
+steps = (market.min_order_value / best_bid / step).to_integral_value(ROUND_CEILING)
 sim = await oms.init_trade_simulation(
     sub_account=1,
     asset_id=asset,
     is_buy=True,
-    size="0.01",
-    limit_price=str(depth.bids[0][0]),
+    size=format(steps * step, "f"),
+    limit_price=str(best_bid),
     trade_type="margin",
 )
-assert sim.trade_accepted, f"simulation rejected: {sim}"
+assert sim.trade_accepted, f"simulation rejected ({sim.rejection_reason}): {sim}"
 ```
 
 ### D. Passive post-only margin quote & terminal cancel proof (live mutation)

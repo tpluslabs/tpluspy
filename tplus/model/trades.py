@@ -243,3 +243,24 @@ def parse_trade_event(data: dict[str, Any]) -> TradeEvent:
 
     except (KeyError, ValueError, TypeError) as e:
         raise ValueError(f"Invalid data for trade event type {event_type}: {data}") from e
+
+
+class TradeTotal(BaseModel):
+    """Committed fills in one market, sub-account, side and classification."""
+
+    sub_account: int
+    asset_id: AssetIdentifier
+    side: Literal["Buy", "Sell"]
+    is_liquidation: bool
+    is_auto_deleverage: bool
+    bucket_start_ns: int | None
+    quantity: Decimal
+    amount: Decimal
+    fees_paid: Decimal
+    rebates_received: Decimal
+
+
+class TradeTotalsPage(BaseModel):
+    totals: list[TradeTotal]
+    has_next_page: bool
+    next_cursor: str | None

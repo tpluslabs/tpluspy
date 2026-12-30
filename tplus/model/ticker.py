@@ -50,6 +50,24 @@ class TickerPriceState(str, Enum):
         return self.value
 
 
+class PriceSample(BaseModel):
+    """Mark and index observed together. The displayed index may be stale."""
+
+    asset_id: AssetIdentifier
+    timestamp_ns: int
+    mark_price: Decimal | None
+    index_price: Decimal | None
+    price_state: TickerPriceState
+
+
+class PriceHistoryPage(BaseModel):
+    """Newest observations first. Use next_end_timestamp_ns as the next exclusive end."""
+
+    items: list[PriceSample]
+    has_next_page: bool
+    next_end_timestamp_ns: int | None
+
+
 class Ticker(BaseModel):
     """24h summary for one market."""
 
@@ -68,11 +86,18 @@ class Ticker(BaseModel):
     price_change_pct_24h: Decimal | None = None
     timestamp_ns: int
     timestamp_ms: int
+    # When the orderbook last changed a level of the book `best_bid` and `best_ask` are read
+    # from, on the orderbook's clock, since the Unix epoch. None while no book is held.
+    book_timestamp_ns: int | None = None
+    book_timestamp_ms: int | None = None
 
     @model_validator(mode="before")
     @classmethod
     def _with_milliseconds(cls, value: Any) -> Any:
-        return with_millisecond_aliases(value, (("timestamp_ns", "timestamp_ms"),))
+        return with_millisecond_aliases(
+            value,
+            (("timestamp_ns", "timestamp_ms"), ("book_timestamp_ns", "book_timestamp_ms")),
+        )
 
 
 def parse_tickers(data: list[dict]) -> list[Ticker]:

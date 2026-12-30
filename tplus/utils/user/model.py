@@ -258,6 +258,11 @@ class User:
         """Hex-encoded Ed25519 public key (no ``0x`` prefix)."""
         return UserPublicKey(self.pubkey())
 
+    @property
+    def signer_public_key(self) -> str:
+        """The public key of the key that signs for this user."""
+        return self.public_key
+
     @cached_property
     def public_key_vec(self) -> list[int]:
         """Public key as a list of byte-valued integers."""
@@ -335,6 +340,10 @@ class DelegatedUser(User):
     @cached_property
     def public_key(self) -> UserPublicKey:
         return self._account_public_key
+
+    @property
+    def signer_public_key(self) -> str:
+        return self._signer.public_key
 
     @cached_property
     def public_key_vec(self) -> list[int]:

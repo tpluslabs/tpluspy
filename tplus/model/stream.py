@@ -6,6 +6,7 @@ from pydantic import BaseModel
 from tplus.model.intent import parse_intent_aggregate_update
 from tplus.model.order import parse_order_event
 from tplus.model.position import parse_position_update
+from tplus.model.protocol_values import parse_protocol_values_frame
 from tplus.model.sync_fill import parse_sync_fill_event
 from tplus.model.trades import parse_single_user_trade
 from tplus.model.user_event import parse_user_event
@@ -20,6 +21,7 @@ STREAM_CHANNELS = (
     "pending-fills",
     "at_risk",
     "intent",
+    "protocol-values",
 )
 """The channels a ``/stream`` socket can subscribe to."""
 
@@ -31,6 +33,7 @@ _PARSERS: dict[str, Callable[[Any], Any]] = {
     "positions": parse_position_update,
     "intent": parse_intent_aggregate_update,
     "pending-fills": parse_sync_fill_event,
+    "protocol-values": parse_protocol_values_frame,
 }
 
 

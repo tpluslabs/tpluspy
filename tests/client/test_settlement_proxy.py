@@ -6,9 +6,7 @@ SUB_ACCOUNT_INDEX = 5
 
 
 @pytest.fixture(scope="session")
-def settlement_request(
-    user, example_token_address32, example_usd_token_address32
-) -> TxSettlementRequest:
+def settlement_request(user, example_token_address32, usd_token_asset) -> TxSettlementRequest:
     # Inner settlement uses 32-byte asset IDs (padded EVM token addresses), not `addr@chain` vault strings.
     return TxSettlementRequest.create_signed(
         {
@@ -17,7 +15,7 @@ def settlement_request(
             "settler": user.public_key,
             "asset_in": example_token_address32,
             "amount_in": "1000000000000000000",
-            "asset_out": example_usd_token_address32,
+            "asset_out": usd_token_asset.address,
             "amount_out": "500000000000000000",
             "chain_id": "000000000000aa36a7",
             "nonce": 0,

@@ -3,8 +3,10 @@ from typing import Any
 from eth_pydantic_types import HexBytes
 from pydantic import BaseModel, field_validator
 
+from tplus.model.asset_identifier import Address32
 from tplus.model.conversion import ConversionInfo
-from tplus.model.types import ChainID
+from tplus.model.settlement import SettlementMode
+from tplus.model.types import ChainID, UserPublicKey
 
 
 class InnerApproval(BaseModel):
@@ -15,6 +17,31 @@ class InnerApproval(BaseModel):
 class SettlementApproval(BaseModel):
     inner: InnerApproval
     expiry: int
+
+    chain_id: ChainID
+    """The chain the signature is for."""
+
+    vault: Address32
+    """The deposit contract on ``chain_id`` that checks this approval, as a 32-byte address."""
+
+    tplus_user: UserPublicKey
+    """The user whose tokens the settlement moves."""
+
+    sub_account_index: int
+    """The sub-account the approval binds."""
+
+    settler: UserPublicKey
+    """The settler the approval binds: the request's settler, or ``tplus_user`` when it named
+    none."""
+
+    mode: SettlementMode
+    """The settlement mode the approval binds."""
+
+    asset_in: Address32
+    """The token entering the deposit contract."""
+
+    asset_out: Address32
+    """The token leaving the deposit contract."""
 
     amount_in: int
     """The chain amount the vault takes in."""

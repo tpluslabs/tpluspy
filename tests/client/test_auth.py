@@ -5,17 +5,22 @@ from collections.abc import Callable
 
 import httpx
 import pytest
+from cryptography.exceptions import InvalidSignature
 from websockets.datastructures import Headers
 from websockets.exceptions import InvalidStatus, InvalidStatusCode
 from websockets.http11 import Response
 
 from tplus.client.auth import Auth, AuthenticatedClient
 from tplus.client.base import BaseClient, ClientSettings
+from tplus.client.market_data import MarketDataClient
 from tplus.exceptions import MissingClientUserError
 from tplus.model.auth import AuthRequestBody
 from tplus.model.multisig import AdditionalSigner, SignerKey
 from tplus.model.types import UserPublicKey
+from tplus.utils.timeout import NANOS_PER_SECOND
 from tplus.utils.user import DelegatedUser, User
+
+TOKEN_LIFETIME_NS = 60 * 60 * NANOS_PER_SECOND
 
 # What the OMS and the MDS answer for a missing, unknown or expired token.
 SESSION_REJECTED = {
@@ -98,7 +103,7 @@ class FakeAuthBackend:
     @property
     def expiry_ns(self) -> int:
         return (
-            self._expiry_ns if self._expiry_ns is not None else time.time_ns() + 3_600_000_000_000
+            self._expiry_ns if self._expiry_ns is not None else time.time_ns() + TOKEN_LIFETIME_NS
         )
 
     def _token_for(self, attempt: int) -> str:
@@ -206,7 +211,7 @@ class TestAuth:
                 auth_payloads.append(AuthRequestBody.model_validate_json(request.content))
                 return httpx.Response(
                     200,
-                    json={"token": "tok", "expiry_ns": time.time_ns() + 3_600_000_000_000},
+                    json={"token": "tok", "expiry_ns": time.time_ns() + TOKEN_LIFETIME_NS},
                 )
             return httpx.Response(404)
 
@@ -222,11 +227,79 @@ class TestAuth:
         assert payload.user_id == account.public_key
         assert payload.signature == []
         assert payload.additional_signers[0].signer == SignerKey.ed25519(signer.public_key_vec)
-        signer.vk.verify(bytes(payload.additional_signers[0].signature), b"nonce")
+        signer.vk.verify(bytes(payload.additional_signers[0].signature), b"oms.login.v1:nonce")
         await client.close()
 
     @pytest.mark.anyio
-    async def test_evm_delegated_user_authenticates_with_a_secp_signer(self, eth_account):
+    @pytest.mark.usefixtures("token_cache_password")
+    async def test_ensure_auth_keeps_cached_tokens_of_each_signer_apart(self, tmp_path):
+        account = User()
+        tokens = {}
+        for name in ("dashboard", "trader"):
+            delegated = DelegatedUser(account.public_key, User())
+
+            def handler(request: httpx.Request, name=name) -> httpx.Response:
+                if request.url.path == "/auth":
+                    return httpx.Response(
+                        200,
+                        json={"token": name, "expiry_ns": time.time_ns() + TOKEN_LIFETIME_NS},
+                    )
+                return httpx.Response(200, json={"value": "nonce"})
+
+            httpx_client = httpx.AsyncClient(
+                base_url="http://test", transport=httpx.MockTransport(handler)
+            )
+            client = AuthenticatedClient(
+                base_url="http://test",
+                default_user=delegated,
+                client=httpx_client,
+                auth=Auth(cache_dir=tmp_path),
+            )
+            await client._ensure_auth()
+            tokens[name] = client._auth.token
+            await client.close()
+
+        assert tokens == {"dashboard": "dashboard", "trader": "trader"}
+
+    @pytest.mark.anyio
+    async def test_ensure_auth_logs_in_again_for_another_signer(self):
+        account = User()
+        dashboard = DelegatedUser(account.public_key, User())
+        trader = DelegatedUser(account.public_key, User())
+        tokens_by_signer = {
+            dashboard.signer_public_key: "dashboard",
+            trader.signer_public_key: "trader",
+        }
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/auth":
+                payload = AuthRequestBody.model_validate_json(request.content)
+                signer = bytes(payload.additional_signers[0].signer.key_bytes).hex()
+                return httpx.Response(
+                    200,
+                    json={
+                        "token": tokens_by_signer[signer],
+                        "expiry_ns": time.time_ns() + TOKEN_LIFETIME_NS,
+                    },
+                )
+            return httpx.Response(200, json={"value": "nonce"})
+
+        httpx_client = httpx.AsyncClient(
+            base_url="http://test", transport=httpx.MockTransport(handler)
+        )
+        client = AuthenticatedClient(
+            base_url="http://test", default_user=dashboard, client=httpx_client
+        )
+
+        await client._ensure_auth(user=dashboard)
+        assert client._auth.token == "dashboard"
+        await client._ensure_auth(user=trader)
+        assert client._auth.token == "trader"
+        await client.close()
+
+    @pytest.mark.anyio
+    @pytest.mark.usefixtures("token_cache_password")
+    async def test_evm_delegated_user_authenticates_with_a_secp_signer(self, eth_account, tmp_path):
         from tests.utils.test_evm_user import verify_like_backend
         from tplus.utils.user import EvmDelegatedUser
 
@@ -241,17 +314,20 @@ class TestAuth:
                 auth_payloads.append(AuthRequestBody.model_validate_json(request.content))
                 return httpx.Response(
                     200,
-                    json={"token": "tok", "expiry_ns": time.time_ns() + 3_600_000_000_000},
+                    json={"token": "tok", "expiry_ns": time.time_ns() + TOKEN_LIFETIME_NS},
                 )
             return httpx.Response(404)
 
         transport = httpx.MockTransport(handler)
         httpx_client = httpx.AsyncClient(base_url="http://test", transport=transport)
         client = AuthenticatedClient(
-            base_url="http://test", default_user=wallet_user, client=httpx_client
+            base_url="http://test",
+            default_user=wallet_user,
+            client=httpx_client,
+            auth=Auth(cache_dir=tmp_path),
         )
 
-        await client._authenticate()
+        await client._ensure_auth()
 
         payload = auth_payloads[0]
         assert payload.user_id == account_id
@@ -259,7 +335,45 @@ class TestAuth:
         assert payload.signature == []
         additional = payload.additional_signers[0]
         assert additional.signer == SignerKey.secp256k1(list(wallet_user.signer_key))
-        assert verify_like_backend(wallet_user.signer_key, "nonce", additional.signature)
+        assert verify_like_backend(
+            wallet_user.signer_key, "oms.login.v1:nonce", additional.signature
+        )
+        await client.close()
+
+    @pytest.mark.anyio
+    @pytest.mark.parametrize(
+        "client_cls,service",
+        [(AuthenticatedClient, "oms"), (MarketDataClient, "mds")],
+    )
+    async def test_login_signature_does_not_verify_over_raw_payload_returned_as_nonce(
+        self, client_cls, service
+    ):
+        user = User()
+        hostile_payload = '{"tplus_user":"00","amount":"100"}'
+        auth_payloads: list[AuthRequestBody] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path == f"/nonce/{user.public_key}":
+                return httpx.Response(200, json={"value": hostile_payload})
+            if request.url.path == "/auth":
+                auth_payloads.append(AuthRequestBody.model_validate_json(request.content))
+                return httpx.Response(
+                    200,
+                    json={"token": "tok", "expiry_ns": time.time_ns() + TOKEN_LIFETIME_NS},
+                )
+            return httpx.Response(404)
+
+        transport = httpx.MockTransport(handler)
+        httpx_client = httpx.AsyncClient(base_url="http://test", transport=transport)
+        client = client_cls(base_url="http://test", default_user=user, client=httpx_client)
+
+        await client._authenticate()
+
+        payload = auth_payloads[0]
+        sig = bytes(payload.signature)
+        with pytest.raises(InvalidSignature):
+            user.vk.verify(sig, hostile_payload.encode())
+        user.vk.verify(sig, f"{service}.login.v1:{hostile_payload}".encode())
         await client.close()
 
 
@@ -456,7 +570,9 @@ class TestAuthenticatedClient:
         assert child._auth_cache_scope() == "http://localhost:3032/market-data"
 
     @pytest.mark.anyio
-    @pytest.mark.parametrize("code", ["UNAUTHORIZED", "TOKEN_EXPIRED", "TOKEN_EVICTED"])
+    @pytest.mark.parametrize(
+        "code", ["UNAUTHORIZED", "TOKEN_EXPIRED", "TOKEN_EVICTED", "TOKEN_REVOKED"]
+    )
     async def test_request_retries_once_after_401(self, code):
         user = User()
         auth_calls = 0
@@ -919,11 +1035,11 @@ class TestAuthenticatedClient:
         assert backend.auth_bodies[0] == AuthRequestBody(
             user_id=master.public_key,
             nonce="n",
-            signature=list(master.sign("n")),
+            signature=list(master.sign("oms.login.v1:n")),
             additional_signers=[
                 AdditionalSigner(
                     signer=SignerKey.ed25519(cosigner.public_key_vec),
-                    signature=list(cosigner.sign("n")),
+                    signature=list(cosigner.sign("oms.login.v1:n")),
                 )
             ],
         )

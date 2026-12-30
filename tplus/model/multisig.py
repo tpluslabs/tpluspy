@@ -62,3 +62,8 @@ class SignerEntry(BaseModel):
         if isinstance(data, dict) and data.get("max_multisig_permission_level") is None:
             data.pop("max_multisig_permission_level", None)
         return data
+
+
+class WebAuthnConfig(BaseModel):
+    rp_id: str
+    expected_origins: list[str]

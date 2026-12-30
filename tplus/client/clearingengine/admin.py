@@ -527,6 +527,9 @@ class AdminClient(BaseClearingEngineClient):
             json_data={},
         )
 
+    async def reset_vault_event_records(self):
+        await self._post("admin/vault-events/reset", json_data={})
+
     async def reset_max_one_hr_admissions(self):
         await self._post(
             "admin/admissions/reset-1hr",

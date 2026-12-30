@@ -58,6 +58,33 @@ class OmsAdminClient(AuthenticatedClient):
         )
         await self._post("admin/sync-book/close", json_data=body, requires_auth=False)
 
+    async def rotate_mds_pseudonyms(self, operator_secret: str) -> dict:
+        """Start a new pseudonym generation for every user of this OMS in its market-data
+        database (``POST /admin/mds-pseudonyms/rotate``). Signed with the OMS operator key.
+        Users still read the history stored under earlier generations."""
+        body = self._signed_operator_action(
+            b"oms.admin.rotate_mds_pseudonyms.v1", operator_secret, None, None
+        )
+        return await self._post("admin/mds-pseudonyms/rotate", json_data=body, requires_auth=False)
+
+    @staticmethod
+    def _signed_operator_action(
+        domain: bytes,
+        operator_secret: str,
+        timestamp_ns: int | None,
+        nonce: int | None,
+        signed_fields: bytes = b"",
+        **fields: str,
+    ) -> dict:
+        ts = time.time_ns() if timestamp_ns is None else timestamp_ns
+        request_nonce = time.time_ns() if nonce is None else nonce
+        payload = domain + request_nonce.to_bytes(8, "big") + ts.to_bytes(8, "big") + signed_fields
+        signature = sign_operator_payload(payload, load_operator_sk(operator_secret))
+        return {
+            "inner": {"timestamp_ns": ts, "nonce": request_nonce, **fields},
+            "signature": signature,
+        }
+
     @staticmethod
     def _signed_sync_book_action(
         domain: bytes,
@@ -67,27 +94,17 @@ class OmsAdminClient(AuthenticatedClient):
         timestamp_ns: int | None,
         nonce: int | None,
     ) -> dict:
-        ts = time.time_ns() if timestamp_ns is None else timestamp_ns
-        request_nonce = time.time_ns() if nonce is None else nonce
         user_id = to_user_public_key(user)
         asset = canonical_asset_id(asset_id)
-        payload = (
-            domain
-            + request_nonce.to_bytes(8, "big")
-            + ts.to_bytes(8, "big")
-            + bytes.fromhex(user_id)
-            + asset.encode()
+        return OmsAdminClient._signed_operator_action(
+            domain,
+            operator_secret,
+            timestamp_ns,
+            nonce,
+            bytes.fromhex(user_id) + asset.encode(),
+            asset_id=asset,
+            user_id=user_id,
         )
-        signature = sign_operator_payload(payload, load_operator_sk(operator_secret))
-        return {
-            "inner": {
-                "timestamp_ns": ts,
-                "nonce": request_nonce,
-                "asset_id": asset,
-                "user_id": user_id,
-            },
-            "signature": signature,
-        }
 
     async def list_suspended_withdrawals(self) -> dict:
         """Every user whose withdrawals the clearing engine has suspended, oldest first.

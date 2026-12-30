@@ -213,3 +213,20 @@ if _EVM_AVAILABLE:
             )
         )
         click.echo(f"Withdrawal executed. Nonce: {info.nonce}")
+
+    @withdraw.command("execute-approved", cls=ConnectedProviderCommand)
+    @tplus_network_option()
+    @orderbook_url_option()
+    @ignore_ssl_option()
+    @tplus_account_option()
+    @account_option()
+    @pass_cli_context
+    def _execute_approved(cli_ctx: CLIContext, account):
+        """Execute approved withdrawals on-chain, lowest nonce first."""
+        manager = _build_manager(cli_ctx, account)
+        withdrawals = asyncio.run(manager.execute_approved_withdrawals())
+        if not withdrawals:
+            click.echo("No approved withdrawals to execute.")
+            return
+
+        click.echo(f"Executed nonces: {', '.join(f'{info.nonce}' for info in withdrawals)}")

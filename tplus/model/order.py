@@ -151,6 +151,10 @@ class OrderResponse(BaseModel):
     #: orderbook admits the child order, and for a child order whose parent the orderbook did not
     #: name.
     parent_tplus_order_id: str | None = None
+    #: Quantity-weighted average price of the finalized fills: their exact total divided by
+    #: their quantity. ``None`` while nothing is finalized, when that total is unknown, and
+    #: when a decimal cannot hold the price.
+    finalized_avg_fill_price: Decimal | None = None
     last_update_timestamp_ns: int | None
     is_immediate_or_cancel: bool | None = None
     is_fill_or_kill: bool | None = None
@@ -200,6 +204,10 @@ class HistoricalUserOrder(BaseModel):
     #: the field.
     parent_tplus_order_id: str | None = None
     removal_reason: str | None = None
+    #: Quantity-weighted average price of the finalized fills: their exact total divided by
+    #: their quantity. ``None`` while nothing is finalized, when that total is unknown (for a
+    #: row written before the field, for example), and when a decimal cannot hold the price.
+    finalized_avg_fill_price: Decimal | None = None
 
 
 def parse_orders(orders_data: list[dict[str, Any]]) -> list[OrderResponse]:

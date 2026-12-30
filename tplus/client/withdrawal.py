@@ -1,5 +1,5 @@
 from tplus.client.auth import AuthenticatedClient
-from tplus.exceptions import OmsError
+from tplus.exceptions import UnreadableWithdrawalReplyError
 from tplus.model.withdrawal import (
     QueuedWithdrawal,
     ResumeWithdrawalsRequest,
@@ -20,20 +20,34 @@ class WithdrawalClient(AuthenticatedClient):
     ) -> None:
         super().__init__(base_url, **kwargs)
 
-    async def init_withdrawal(self, withdrawal: dict | WithdrawalRequest) -> None:
+    async def init_withdrawal(self, withdrawal: dict | WithdrawalRequest) -> int | None:
+        """Submit a withdrawal request.
+
+        Returns the withdrawal's nonce, as the clearing engine resolved it; ``None`` when the
+        OMS reply does not carry it. Raises :class:`~tplus.exceptions.OmsError` with code
+        ``TIMEOUT_UNKNOWN_STATE`` when the clearing engine did not answer in time, and
+        :class:`~tplus.exceptions.UnreadableWithdrawalReplyError` when the reply neither
+        confirms nor refuses the withdrawal: in both cases it may or may not exist.
+        """
         if isinstance(withdrawal, dict):
             withdrawal = WithdrawalRequest.model_validate(withdrawal)
 
         json_data = withdrawal.model_dump(mode="json")
-        try:
-            response = await self._post("withdrawal/init", json_data=json_data)
-        except OmsError as err:
-            if err.code != "TIMEOUT_UNKNOWN_STATE":
-                raise
-            return
-        if isinstance(response, dict) and response.get("success") is False:
+        response = await self._post("withdrawal/init", json_data=json_data)
+        if not isinstance(response, dict):
+            raise UnreadableWithdrawalReplyError(response)
+
+        if response.get("success") is False:
             reason = response.get("details") or "Withdrawal initialization failed"
             raise RuntimeError(str(reason))
+
+        nonce = response.get("nonce")
+        # `bool` is an `int` subclass.
+        is_nonce = nonce is None or (type(nonce) is int and nonce >= 0)
+        if response.get("success") is not True or not is_nonce:
+            raise UnreadableWithdrawalReplyError(response)
+
+        return nonce
 
     async def resume_withdrawals(self, request: dict | ResumeWithdrawalsRequest) -> None:
         """Lift ``request.inner.target_user``'s withdrawal suspension.

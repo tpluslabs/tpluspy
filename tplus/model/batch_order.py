@@ -98,6 +98,13 @@ class CancelAllOrdersResponse(BaseModel):
     """Markets whose cancel-all could not be dispatched, set when ``status`` is ``partial``."""
 
 
+class CancelAllAfterResponse(BaseModel):
+    """When a sub-account's cancel-all countdown runs out."""
+
+    deadline_ms: int | None
+    """Milliseconds since the Unix epoch; ``None`` once the countdown is disarmed."""
+
+
 class BatchCancelSubmission(BaseModel):
     """The ``submitted`` acknowledgement of a ``BatchCancelRequest`` on the ``/control`` channel.
 

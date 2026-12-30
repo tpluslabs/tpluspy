@@ -192,6 +192,10 @@ class Web3Backend(EVMBackend):
         except Exception:
             return int(self.w3.eth.get_block("latest")["timestamp"]) + 12
 
+    @property
+    def latest_timestamp(self) -> int:
+        return int(self.w3.eth.get_block("latest")["timestamp"])
+
     def get_storage(self, address: str, slot: int) -> bytes:
         return bytes(self.w3.eth.get_storage_at(self._checksum(address), slot))
 

@@ -2,6 +2,8 @@ import time
 from typing import TYPE_CHECKING, TypedDict, cast
 
 from tplus.client.clearingengine.base import BaseClearingEngineClient
+from tplus.model.operator_settings import XmVenueClass
+from tplus.model.types import UserPublicKey
 
 if TYPE_CHECKING:
     from tplus.types import UserLike
@@ -78,3 +80,20 @@ class CrossVenueClient(BaseClearingEngineClient):
         signature = user.sk.sign(payload).hex()
         endpoint = f"xm/venue/{user.public_key}/{venue}?timestamp_ns={ts}&signature={signature}"
         return cast(XmVenueState, await self._get(endpoint, requires_auth=False))
+
+    async def get_venue_limit(self, venue: int, user: UserPublicKey) -> int:
+        """The limit the ``(user, venue)`` pair is on, or would be created with, in 1e18 units."""
+        account = UserPublicKey.__validate_user__(user)
+        response = await self._get(f"xm/venue-limit/{venue}/{account}")
+        return int(response["limit"])
+
+    async def is_xm_user_allowed(
+        self,
+        venue_class: XmVenueClass,
+        venue: int,
+        user: UserPublicKey,
+    ) -> bool:
+        """Whether the risk council's allowlist for the venue admits ``user``."""
+        account = UserPublicKey.__validate_user__(user)
+        response = await self._get(f"xm/user-allowlist/{venue_class.value}/{venue}/{account}")
+        return bool(response["allowed"])

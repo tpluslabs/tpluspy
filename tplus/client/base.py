@@ -181,7 +181,8 @@ class BaseClient:
             signer (SignerKey): The signer key to look up.
 
         Returns:
-            list[UserPublicKey]: The account ids ``signer`` can act for, possibly empty.
+            list[UserPublicKey]: The account ids ``signer`` is registered on, possibly empty. A ``read_only``
+                signer can only log in to them.
         """
         result = await self._post(
             "/multisig/signers", json_data=signer.model_dump(mode="json"), requires_auth=False
@@ -495,10 +496,13 @@ class BaseClient:
         control_handler: Callable[[dict[str, Any]], None] | None = None,
         requires_auth: bool = True,
         user: "UserType | None" = None,
+        ws_kwargs: dict[str, Any] | None = None,
     ) -> AsyncIterator[Any]:
         ws_url = self._get_websocket_url(path)
         self.logger.debug("Connecting to %s stream: %s", path, ws_url)
-        websocket_cm = await self._open_ws(path, requires_auth=requires_auth, user=user)
+        websocket_cm = await self._open_ws(
+            path, ws_kwargs=ws_kwargs, requires_auth=requires_auth, user=user
+        )
 
         async with websocket_cm as websocket:
             async for message in websocket:

@@ -40,6 +40,16 @@ def user_dir(tmp_path, monkeypatch):
 
 
 @pytest.fixture(scope="session")
+def ape_account():
+    return APE_ACCOUNT
+
+
+@pytest.fixture(scope="session")
+def chain_id_evm():
+    return CHAIN_ID_EVM
+
+
+@pytest.fixture(scope="session")
 def runner():
     return CliRunner()
 
@@ -53,6 +63,13 @@ def mock_blockchain_client(mocker):
         return_value=client,
     )
     return client
+
+
+@pytest.fixture
+def mock_withdrawal_manager(mocker):
+    """Patch the CLI's ``WithdrawalManager`` and return the mocked manager."""
+    manager_class = mocker.patch("tplus.evm.managers.withdraw.WithdrawalManager", autospec=True)
+    return manager_class.return_value
 
 
 @pytest.fixture

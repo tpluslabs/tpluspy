@@ -102,8 +102,14 @@ class MarketResponse(BaseModel):
     is_margin_enabled: bool = False
     isolated_only: bool = False
     min_order_size: str | None = None
+    min_order_value: Decimal | None = None
+    """Minimum value (price x quantity, in quote-asset units) of a resting order: an
+    untriggered GTC or GTD limit order, or a sync quote. Trigger orders, IOC and FOK limit
+    orders, market orders and sync takers are exempt. Distinct from `min_order_size`, the
+    quantity step. None when the OMS predates the field."""
     tick_size: str | None = None
     fee_schedule: MarketFeeSchedule | None = None
+    taker_speed_bump_ns: int | None = None
     asset: MarketAsset = Field(default_factory=MarketAsset)
 
 
